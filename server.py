@@ -29,7 +29,7 @@ from window_manager import WindowManager
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
 CERTS_DIR = BASE_DIR / ".certs"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 TOKEN_TTL_SECONDS = 12 * 3600
 
 
@@ -44,6 +44,10 @@ class WindowActionRequest(BaseModel):
 
 class ClipboardRequest(BaseModel):
     text: str = Field(..., max_length=16384)
+
+
+class TerminalCommandRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=240)
 
 
 class SessionAuth:
@@ -100,7 +104,7 @@ def create_app(
 
     wm = WindowManager(display=display, dry_run=dry_run)
     input_engine = InputEngine(wm, dry_run=dry_run)
-    capture_engine = ScreenCaptureEngine(wm, input_engine, force_canvas=force_canvas)
+    capture_engine = ScreenCaptureEngine(wm, input_engine, force_canvas=force_canvas, certs_dir=CERTS_DIR)
     auth = SessionAuth(pin=pin)
     started_at = time.time()
 
@@ -169,7 +173,41 @@ def create_app(
             "dry_run": dry_run,
             "uptime_s": round(time.time() - started_at, 1),
             "active_sessions": auth.active_sessions(),
+            "capture": capture_engine.get_capture_status(),
+            "input_backend": input_engine.backend_name,
         }
+
+    @app.get("/api/capture/status")
+    async def api_capture_status() -> Dict[str, Any]:
+        return capture_engine.get_capture_status()
+
+    @app.post("/api/capture/pipewire/start")
+    async def api_pipewire_start(
+        request: Request,
+        token: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        client_host = request.client.host if request.client else ""
+        if client_host not in ("127.0.0.1", "::1"):
+            require_auth(request, token)
+        return capture_engine.pipewire.start_async(interactive=True)
+
+    @app.post("/api/capture/pipewire/stop")
+    async def api_pipewire_stop(
+        request: Request,
+        token: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        client_host = request.client.host if request.client else ""
+        if client_host not in ("127.0.0.1", "::1"):
+            require_auth(request, token)
+        capture_engine.pipewire.stop()
+        return {"ok": True, **capture_engine.get_capture_status()}
+
+    @app.post("/api/terminal/run")
+    async def api_terminal_run(
+        body: TerminalCommandRequest,
+        _token: str = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(capture_engine.run_terminal_command, body.command)
 
     @app.get("/api/info")
     async def api_info(request: Request) -> Dict[str, Any]:
@@ -191,6 +229,8 @@ def create_app(
             "urls": urls,
             "displays": displays,
             "window_count": len(windows),
+            "capture": capture_engine.get_capture_status(),
+            "input_backend": input_engine.backend_name,
             "pairing": {
                 "method": "6-digit PIN -> POST /api/pair -> Bearer token",
                 "pin_length": len(auth.pin),
@@ -268,9 +308,11 @@ def create_app(
         _token: str = Depends(require_auth),
     ) -> Dict[str, Any]:
         try:
-            return input_engine.handle_event(payload)
+            return await asyncio.to_thread(input_engine.handle_event, payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     @app.get("/api/snapshot")
     async def api_snapshot(

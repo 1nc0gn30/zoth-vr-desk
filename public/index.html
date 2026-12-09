@@ -82,7 +82,7 @@
     <canvas id="vr-canvas" aria-label="Interactive curved virtual desktop 3D canvas"></canvas>
     <div id="stage-hint" class="stage-hint" aria-live="polite">
       <span class="hint-dot"></span>
-      <span id="stage-hint-text">Point &amp; click screen to control • Drag outside to orbit</span>
+      <span id="stage-hint-text">Hold Grip or Grab Bar to move screens in 3D • Trigger to click • B/Y Right-Click</span>
     </div>
   </main>
 
@@ -99,7 +99,7 @@
       <div class="brand-text">
         <div class="brand-title-row">
           <h1>Zoth Spatial Desk</h1>
-          <span class="ver-badge">v1.0</span>
+          <span class="ver-badge">v2.0</span>
         </div>
         <div class="status-line">
           <span id="conn-dot" class="status-dot"></span>
@@ -160,6 +160,20 @@
 
     <!-- Panel: Windows & Multi-Screen -->
     <section id="panel-windows" class="drawer-panel" hidden>
+      <div class="card">
+        <div class="card-label">SPAWN GRABBABLE 3D WING SCREENS</div>
+        <div class="btn-row" style="flex-wrap:wrap;gap:6px;">
+          <button id="btn-spawn-terminal" class="btn btn-gold btn-sm" type="button">+ Live Terminal</button>
+          <button id="btn-spawn-ops" class="btn btn-cyan btn-sm" type="button">+ Ops Monitor</button>
+          <button id="btn-spawn-left" class="btn btn-ghost btn-sm" type="button">+ Split Left</button>
+          <button id="btn-spawn-right" class="btn btn-ghost btn-sm" type="button">+ Split Right</button>
+          <button id="btn-toggle-vrkbd" class="btn btn-ghost btn-sm" type="button">⌨ 3D Keyboard</button>
+        </div>
+        <div class="pin-row" style="margin-top:4px;">
+          <input id="term-cmd-input" type="text" placeholder="Run host command in 3D Terminal…" aria-label="Host shell command" />
+          <button id="btn-term-run" class="btn btn-gold btn-sm" type="button">Run</button>
+        </div>
+      </div>
       <div class="panel-toolbar">
         <span id="win-count-label" class="muted-note">Scanning host windows…</span>
         <button id="btn-refresh-windows" class="btn btn-ghost btn-sm" type="button">Refresh</button>
@@ -186,6 +200,15 @@
         <div class="btn-row">
           <button id="btn-recenter" class="btn btn-ghost btn-sm" type="button">Recenter Screen</button>
           <button id="btn-clear-floats" class="btn btn-ghost btn-sm" type="button">Close Satellites</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">CAPTURE ENGINE &amp; 30FPS PIPEWIRE</div>
+        <p id="capture-backend-note" class="muted-note">Detecting Wayland/X11 capture backend…</p>
+        <div class="btn-row">
+          <button id="btn-pipewire-start" class="btn btn-cyan btn-sm" type="button">⚡ Enable 30fps PipeWire</button>
+          <button id="btn-toggle-vrkbd-2" class="btn btn-ghost btn-sm" type="button">⌨ 3D Keyboard</button>
         </div>
       </div>
 
@@ -280,6 +303,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/static/vr_desk.js"></script>
+  <script type="module" src="/static/vr_desk.js?v=2"></script>
 </body>
 </html>
