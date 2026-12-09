@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -210,14 +211,15 @@ class ScreenCaptureEngine:
             return {"ok": True, "dry_run": True, "output": "[dry-run] ok"}
         try:
             proc = subprocess.run(
-                ["bash", "-lc", cmd],
+                ["bash", "-c", cmd],
                 capture_output=True,
                 text=True,
                 timeout=8.0,
                 check=False,
             )
             combined = (proc.stdout or "") + (proc.stderr or "")
-            lines = [ln.rstrip() for ln in combined.splitlines() if ln.strip()][:18]
+            ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+            lines = [ansi_re.sub("", ln).rstrip() for ln in combined.splitlines() if ln.strip()][:18]
             if not lines:
                 lines = [f"(exit {proc.returncode})"]
             with self._term_lock:

@@ -80,10 +80,15 @@ body {
   letter-spacing: 0.01em;
   pointer-events: none;
   white-space: nowrap;
-  max-width: calc(100vw - 24px);
+  max-width: calc(100vw - 20px);
+  overflow: hidden;
+  z-index: 12;
+}
+
+#stage-hint-text {
   overflow: hidden;
   text-overflow: ellipsis;
-  z-index: 12;
+  min-width: 0;
 }
 
 .hint-dot {
