@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zoth Spatial Desk — Zero-Cable WebXR Virtual Desktop</title>
+  <meta name="description" content="100% wireless WebXR Virtual Desktop and multi-window remote workstation for Meta Quest 3/3S, Pico, Vision Pro, and desktop browsers over Wi-Fi or Tailscale." />
+  <meta name="theme-color" content="#07080D" />
+
+  <!-- OpenGraph & Twitter Cards -->
+  <meta property="og:title" content="Zoth Spatial Desk — Zero-Cable WebXR Virtual Desktop" />
+  <meta property="og:description" content="Float your curved laptop display and satellite windows in VR or Mixed-Reality Passthrough with 6DoF laser control over Wi-Fi or Tailscale." />
+  <meta property="og:url" content="https://zoth.nullai.tech/vr-desk/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="https://zoth.nullai.tech/vr-desk/static/og-image.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:site" content="@1nc0gn30" />
+  <meta name="twitter:creator" content="@1nc0gn30" />
+  <meta name="twitter:image" content="https://zoth.nullai.tech/vr-desk/static/og-image.svg" />
+
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2307080D'/%3E%3Cpath d='M10 20 Q32 12 54 20 L54 44 Q32 52 10 44 Z' fill='none' stroke='%23D4AF37' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%2300E5FF'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/style.css" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Zoth Spatial Desk",
+        "url": "https://zoth.nullai.tech/vr-desk/",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Linux, Meta Quest OS, WebXR",
+        "description": "Zero-cable WebXR Virtual Desktop and multi-window remote workstation over local Wi-Fi or Tailscale with 6DoF controller raycasting and Passthrough MR.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "creator": {
+          "@type": "Organization",
+          "name": "Neal Frazier Tech",
+          "url": "https://nullai.tech"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How does Zoth Spatial Desk connect to Meta Quest without cables or APKs?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "The host bridge auto-generates a local SAN HTTPS certificate so Meta Quest Browser runs native WebXR directly over Wi-Fi or Tailscale after entering the 6-digit session pairing PIN."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Zoth Spatial Desk send my screen data to external cloud servers?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Video frames, clipboard transfers, and input events stream directly peer-to-peer between your host machine and headset over your local LAN or private Tailscale mesh."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is Zoth Spatial Desk free and open-access?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. All spatial multi-window features, Passthrough MR, and remote input controls are 100% unlocked with optional Buy Us a Coffee support via Stripe or Solana."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <!-- Full-Bleed 3D / WebXR Spatial Canvas -->
+  <main id="spatial-stage" aria-label="3D WebXR Spatial Virtual Desktop Viewport">
+    <canvas id="vr-canvas" aria-label="Interactive curved virtual desktop 3D canvas"></canvas>
+    <div id="stage-hint" class="stage-hint" aria-live="polite">
+      <span class="hint-dot"></span>
+      <span id="stage-hint-text">Point &amp; click screen to control • Drag outside to orbit</span>
+    </div>
+  </main>
+
+  <!-- Top Telemetry & XR Action Header -->
+  <header class="hud-top">
+    <div class="brand-cluster">
+      <img
+        class="brand-mark"
+        src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23101524' stroke='%23D4AF37' stroke-width='2.5'/%3E%3Cpath d='M11 21 Q32 13 53 21 L53 43 Q32 51 11 43 Z' fill='%23070A12' stroke='%23D4AF37' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='4.5' fill='%2300E5FF'/%3E%3C/svg%3E"
+        alt="Zoth Spatial Desk curved display emblem"
+        width="34"
+        height="34"
+      />
+      <div class="brand-text">
+        <div class="brand-title-row">
+          <h1>Zoth Spatial Desk</h1>
+          <span class="ver-badge">v1.0</span>
+        </div>
+        <div class="status-line">
+          <span id="conn-dot" class="status-dot"></span>
+          <span id="conn-label">Connecting…</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="telemetry-pills" aria-label="Live stream telemetry">
+      <div class="stat-pill"><span class="stat-k">FPS</span><strong id="stat-fps">--</strong></div>
+      <div class="stat-pill"><span class="stat-k">RTT</span><strong id="stat-rtt">-- ms</strong></div>
+      <div class="stat-pill stat-hide-sm"><span class="stat-k">DISPLAY</span><strong id="stat-scale">96"</strong></div>
+      <div class="stat-pill stat-hide-md"><span class="stat-k">ENGINE</span><strong id="stat-engine">WebXR</strong></div>
+    </div>
+
+    <div class="xr-actions">
+      <button id="btn-enter-vr" class="btn btn-gold" type="button" title="Enter immersive VR headset mode">
+        Enter VR
+      </button>
+      <button id="btn-enter-ar" class="btn btn-cyan" type="button" title="Enter Meta Quest Mixed-Reality Passthrough">
+        <span class="hide-xs">Passthrough </span>MR
+      </button>
+    </div>
+  </header>
+
+  <!-- Right Floating Inspector Drawer (Single active panel, never blocks curved center) -->
+  <aside id="drawer" class="drawer" aria-label="Spatial Desk Control Drawer" hidden>
+    <div class="drawer-head">
+      <h2 id="drawer-title">Wireless Connect</h2>
+      <button id="drawer-close" class="icon-btn" type="button" aria-label="Close control drawer">✕</button>
+    </div>
+
+    <!-- Panel: Wireless Pairing -->
+    <section id="panel-wireless" class="drawer-panel" hidden>
+      <div class="card">
+        <div class="card-label">SESSION PAIRING (6-DIGIT PIN)</div>
+        <div class="pin-row">
+          <input id="pin-input" type="text" inputmode="numeric" maxlength="6" placeholder="Enter 6-digit PIN" aria-label="6-digit pairing PIN" autocomplete="one-time-code" />
+          <button id="btn-pair" class="btn btn-gold" type="button">Unlock</button>
+        </div>
+        <p id="pair-status" class="muted-note">Local loopback preview auto-pairs; Quest headsets pair with the 6-digit PIN printed in your host terminal.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-label">ZERO-CABLE QUEST URLS (HTTPS / WEBXR)</div>
+        <div id="url-list" class="url-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">QUEST 3 / 3S QUICK SETUP</div>
+        <ol class="step-list">
+          <li>Run <code>zoth-vr-desk serve --tls --port 8448</code> on your laptop.</li>
+          <li>Open the HTTPS Wi-Fi or Tailscale URL in Meta Quest Browser and accept the local certificate once.</li>
+          <li>Enter the 6-digit PIN, then tap <strong>Passthrough MR</strong> or <strong>Enter VR</strong>.</li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Panel: Windows & Multi-Screen -->
+    <section id="panel-windows" class="drawer-panel" hidden>
+      <div class="panel-toolbar">
+        <span id="win-count-label" class="muted-note">Scanning host windows…</span>
+        <button id="btn-refresh-windows" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+      </div>
+      <div id="windows-list" class="windows-list"></div>
+    </section>
+
+    <!-- Panel: Ergonomics, Stream & Clipboard -->
+    <section id="panel-spatial" class="drawer-panel" hidden>
+      <div class="card">
+        <div class="card-label">ERGONOMIC CURVED SCREEN</div>
+        <label class="slider-row">
+          <span>Curvature <strong id="val-curve">38°</strong></span>
+          <input id="slider-curve" type="range" min="0" max="85" value="38" />
+        </label>
+        <label class="slider-row">
+          <span>Screen Size <strong id="val-scale">96"</strong></span>
+          <input id="slider-scale" type="range" min="40" max="140" value="96" />
+        </label>
+        <label class="slider-row">
+          <span>Viewing Distance <strong id="val-dist">1.8m</strong></span>
+          <input id="slider-dist" type="range" min="110" max="300" value="180" />
+        </label>
+        <div class="btn-row">
+          <button id="btn-recenter" class="btn btn-ghost btn-sm" type="button">Recenter Screen</button>
+          <button id="btn-clear-floats" class="btn btn-ghost btn-sm" type="button">Close Satellites</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">STREAM QUALITY PRESET</div>
+        <div class="preset-grid">
+          <button class="btn btn-preset" data-preset="low-latency" type="button">Low-Latency 60fps</button>
+          <button class="btn btn-preset active" data-preset="crisp" type="button">Crisp Coding</button>
+          <button class="btn btn-preset" data-preset="saver" type="button">Bandwidth Saver</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">WIRELESS CLIPBOARD SYNC</div>
+        <textarea id="clip-text" rows="3" placeholder="Sync clipboard text between headset and laptop…" aria-label="Wireless clipboard text"></textarea>
+        <div class="btn-row">
+          <button id="btn-clip-pull" class="btn btn-ghost btn-sm" type="button">Pull from Laptop</button>
+          <button id="btn-clip-push" class="btn btn-gold btn-sm" type="button">Push to Laptop</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel: Tactile Keyboard & Shortcuts -->
+    <section id="panel-keyboard" class="drawer-panel" hidden>
+      <div class="card">
+        <div class="card-label">DIRECT TEXT SEND</div>
+        <div class="pin-row">
+          <input id="type-input" type="text" placeholder="Type text to send to laptop…" aria-label="Text to type on remote laptop" />
+          <button id="btn-send-text" class="btn btn-gold" type="button">Send</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">DEV SHORTCUT STRIP</div>
+        <div class="shortcut-grid">
+          <button class="key-pill" data-key="Escape" type="button">Esc</button>
+          <button class="key-pill" data-key="Tab" type="button">Tab</button>
+          <button class="key-pill" data-key="ctrl+c" type="button">Ctrl+C</button>
+          <button class="key-pill" data-key="ctrl+v" type="button">Ctrl+V</button>
+          <button class="key-pill" data-key="alt+Tab" type="button">Alt+Tab</button>
+          <button class="key-pill" data-key="Super_L" type="button">Super</button>
+          <button class="key-pill" data-key="Return" type="button">Enter</button>
+          <button class="key-pill" data-key="BackSpace" type="button">Bksp</button>
+          <button class="key-pill" data-key="Left" type="button">←</button>
+          <button class="key-pill" data-key="Up" type="button">↑</button>
+          <button class="key-pill" data-key="Down" type="button">↓</button>
+          <button class="key-pill" data-key="Right" type="button">→</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">TACTILE IN-VR KEYBOARD</div>
+        <div id="virtual-kbd" class="virtual-kbd" role="group" aria-label="On-screen virtual keyboard"></div>
+      </div>
+    </section>
+  </aside>
+
+  <!-- Bottom Floating Spatial Control Dock -->
+  <nav class="hud-dock" aria-label="Spatial workstation tools">
+    <button class="dock-btn" data-drawer="windows" type="button">
+      <span class="dock-icon" aria-hidden="true">⊞</span>
+      <span>Windows</span>
+    </button>
+    <button class="dock-btn" data-drawer="spatial" type="button">
+      <span class="dock-icon" aria-hidden="true">◠</span>
+      <span>Spatial</span>
+    </button>
+    <button class="dock-btn" data-drawer="keyboard" type="button">
+      <span class="dock-icon" aria-hidden="true">⌨</span>
+      <span>Keyboard</span>
+    </button>
+    <button class="dock-btn" data-drawer="wireless" type="button">
+      <span class="dock-icon" aria-hidden="true">◎</span>
+      <span>Wireless</span>
+    </button>
+    <div class="dock-sep" aria-hidden="true"></div>
+    <button id="btn-mode-toggle" class="dock-btn dock-btn-accent" type="button" title="Toggle between Ray Control and 3D Orbit Camera">
+      <span class="dock-icon" aria-hidden="true">⌖</span>
+      <span id="mode-label">Ray Control</span>
+    </button>
+  </nav>
+
+  <!-- Subtle Attribution & Open-Access Support Footer -->
+  <footer class="hud-footer">
+    <span class="footer-brand">Engineered by Neal Frazier Tech (<a href="https://github.com/1nc0gn30/zoth-vr-desk" target="_blank" rel="noopener">@1nc0gn30</a>) • <a href="https://nullai.tech" target="_blank" rel="noopener">NullAI Platform</a></span>
+    <div class="footer-support">
+      <a class="coffee-link" href="https://buy.stripe.com/3cIfZg27PdKo2D64Ocfw40X" target="_blank" rel="noopener">☕ Buy Us a Coffee</a>
+      <button id="btn-sol-tip" class="sol-btn" type="button" data-sol="GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK" title="Copy Solana support wallet address">SOL Tip</button>
+    </div>
+  </footer>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="/static/vr_desk.js"></script>
+</body>
+</html>

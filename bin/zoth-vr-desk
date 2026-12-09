@@ -1,0 +1,214 @@
+#!/opt/zothos-ai-env/bin/python3
+"""Zoth Spatial Desk (zoth-vr-desk) CLI launcher & diagnostics tool."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
+from tls_certs import discover_host_ips, ensure_tls_certificate  # noqa: E402
+from window_manager import WindowManager  # noqa: E402
+
+VERSION = "1.0.0"
+
+
+def check_dependencies() -> Dict[str, Any]:
+    bins = ["ffmpeg", "xdotool", "wmctrl", "xrandr", "grim", "xclip", "wl-copy", "openssl", "tailscale"]
+    bin_status = {b: shutil.which(b) for b in bins}
+    py_mods = {}
+    for mod in ["fastapi", "uvicorn", "websockets", "PIL", "cv2"]:
+        try:
+            __import__(mod)
+            py_mods[mod] = True
+        except Exception:
+            py_mods[mod] = False
+    vendor_three = (ROOT_DIR / "public" / "vendor" / "three.module.js").exists()
+    all_core = all(py_mods.values()) and bool(bin_status["openssl"]) and vendor_three
+    return {
+        "ok": all_core,
+        "version": VERSION,
+        "python": sys.executable,
+        "python_modules": py_mods,
+        "system_binaries": bin_status,
+        "offline_threejs": vendor_three,
+    }
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import server
+
+    argv: List[str] = [
+        "--host", args.host,
+        "--port", str(args.port),
+        "--fps", str(args.fps),
+        "--quality", str(args.quality),
+    ]
+    if args.tls:
+        argv.append("--tls")
+    if args.pin:
+        argv.extend(["--pin", args.pin])
+    if args.dry_run_input:
+        argv.append("--dry-run-input")
+    if args.force_canvas:
+        argv.append("--force-canvas")
+    server.main(argv)
+    return 0
+
+
+def cmd_pair(args: argparse.Namespace) -> int:
+    ips = discover_host_ips()
+    port = args.port
+    pin = args.pin or f"{secrets.randbelow(900000) + 100000}"
+    cert_info = None
+    if args.ensure_cert:
+        cert_path, key_path, sans = ensure_tls_certificate(ROOT_DIR / ".certs")
+        cert_info = {"cert": str(cert_path), "key": str(key_path), "sans": sans}
+
+    payload = {
+        "service": "zoth-vr-desk",
+        "version": VERSION,
+        "suggested_pin": pin,
+        "port": port,
+        "quest_urls": [f"https://{ip}:{port}" for ip in ips["lan_ips"] + ips["tailscale_ips"]],
+        "local_url": f"https://127.0.0.1:{port}",
+        "ips": ips,
+        "cert": cert_info,
+        "launch_command": f"zoth-vr-desk serve --tls --port {port} --pin {pin}",
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Zoth Spatial Desk v{VERSION} — Wireless Quest Pairing")
+        print(f"  Suggested PIN : {pin}")
+        for u in payload["quest_urls"] or [payload["local_url"]]:
+            print(f"  Quest HTTPS   : {u}")
+        print(f"  Run Command   : {payload['launch_command']}")
+    return 0
+
+
+def cmd_windows(args: argparse.Namespace) -> int:
+    wm = WindowManager(dry_run=args.dry_run)
+    payload = {
+        "live_x11": wm.has_live_x11(),
+        "displays": [asdict(d) for d in wm.list_displays()],
+        "windows": [asdict(w) for w in wm.list_windows()],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Displays ({len(payload['displays'])}):")
+        for d in payload["displays"]:
+            print(f"  - {d['name']}: {d['width']}x{d['height']}+{d['x']}+{d['y']}")
+        print(f"Windows ({len(payload['windows'])}):")
+        for w in payload["windows"]:
+            flag = "*" if w["active"] else " "
+            print(f"  [{flag}] {w['id']:<12} {w['width']}x{w['height']}  {w['title']}")
+    return 0
+
+
+def cmd_check_deps(args: argparse.Namespace) -> int:
+    report = check_dependencies()
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Zoth Spatial Desk v{VERSION} — Dependency Check: {'READY' if report['ok'] else 'INCOMPLETE'}")
+        print(f"  Python         : {report['python']}")
+        print(f"  Offline Three  : {'OK' if report['offline_threejs'] else 'MISSING'}")
+        for mod, ok in report["python_modules"].items():
+            print(f"  py:{mod:<11} : {'OK' if ok else 'MISSING'}")
+        for b, path in report["system_binaries"].items():
+            print(f"  bin:{b:<10} : {path or 'MISSING'}")
+    return 0 if report["ok"] else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zoth-vr-desk",
+        description="Zoth Spatial Desk — Zero-Cable WebXR Virtual Desktop & Multi-Window Remote Workstation",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON summary")
+    parser.add_argument("--version", action="store_true", help="Show version")
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_serve = sub.add_parser("serve", help="Start the wireless WebXR host streaming server")
+    p_serve.add_argument("--host", default="0.0.0.0")
+    p_serve.add_argument("--port", type=int, default=8448)
+    p_serve.add_argument("--tls", action="store_true", help="Auto-generate SAN cert and serve HTTPS/WSS (required for Quest WebXR)")
+    p_serve.add_argument("--pin", default=None, help="6-digit pairing PIN")
+    p_serve.add_argument("--fps", type=int, default=30)
+    p_serve.add_argument("--quality", type=int, default=72)
+    p_serve.add_argument("--dry-run-input", action="store_true")
+    p_serve.add_argument("--force-canvas", action="store_true")
+
+    p_pair = sub.add_parser("pair", help="Print Quest Wi-Fi / Tailscale HTTPS URLs and pairing PIN")
+    p_pair.add_argument("--port", type=int, default=8448)
+    p_pair.add_argument("--pin", default=None)
+    p_pair.add_argument("--ensure-cert", action="store_true")
+    p_pair.add_argument("--json", action="store_true")
+
+    p_win = sub.add_parser("windows", help="List host displays and open windows")
+    p_win.add_argument("--dry-run", action="store_true")
+    p_win.add_argument("--json", action="store_true")
+
+    p_deps = sub.add_parser("check-deps", help="Verify Python packages, host binaries, and offline Three.js")
+    p_deps.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.version:
+        if args.json:
+            print(json.dumps({"service": "zoth-vr-desk", "version": VERSION}))
+        else:
+            print(f"zoth-vr-desk {VERSION}")
+        return 0
+
+    if args.command == "serve":
+        return cmd_serve(args)
+    if args.command == "pair":
+        return cmd_pair(args)
+    if args.command == "windows":
+        return cmd_windows(args)
+    if args.command == "check-deps":
+        return cmd_check_deps(args)
+
+    if args.json:
+        ips = discover_host_ips()
+        deps = check_dependencies()
+        print(
+            json.dumps(
+                {
+                    "service": "zoth-vr-desk",
+                    "name": "Zoth Spatial Desk",
+                    "version": VERSION,
+                    "ready": deps["ok"],
+                    "ips": ips,
+                    "commands": ["serve", "pair", "windows", "check-deps"],
+                    "quest_launch": "zoth-vr-desk serve --tls --port 8448",
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

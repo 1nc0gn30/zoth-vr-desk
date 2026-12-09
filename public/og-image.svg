@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#07080D"/>
+      <stop offset="55%" stop-color="#0D1220"/>
+      <stop offset="100%" stop-color="#07080D"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D4AF37"/>
+      <stop offset="50%" stop-color="#F5DF98"/>
+      <stop offset="100%" stop-color="#00E5FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <g stroke="#182236" stroke-width="1" opacity="0.65">
+    <path d="M0 440 L1200 440 M0 490 L1200 490 M0 550 L1200 550"/>
+    <path d="M200 440 L40 630 M400 440 L300 630 M600 440 L600 630 M800 440 L900 630 M1000 440 L1160 630"/>
+  </g>
+  <path d="M250 155 Q600 105 950 155 L950 405 Q600 455 250 405 Z" fill="#0F1524" stroke="url(#gold)" stroke-width="3"/>
+  <path d="M80 190 L215 170 L215 380 L80 395 Z" fill="#0C111E" stroke="#00E5FF" stroke-width="2" opacity="0.85"/>
+  <path d="M985 170 L1120 190 L1120 395 L985 380 Z" fill="#0C111E" stroke="#D4AF37" stroke-width="2" opacity="0.85"/>
+  <text x="600" y="265" text-anchor="middle" fill="#F5F3EB" font-family="sans-serif" font-size="48" font-weight="700">Zoth Spatial Desk</text>
+  <text x="600" y="318" text-anchor="middle" fill="#D4AF37" font-family="monospace" font-size="22">ZERO-CABLE WEBXR VIRTUAL DESKTOP &amp; MULTI-WINDOW WORKSTATION</text>
+  <text x="600" y="362" text-anchor="middle" fill="#00E5FF" font-family="monospace" font-size="18">META QUEST 3 / 3S PASSTHROUGH MR  •  WIFI &amp; TAILSCALE  •  6DOF LASER CONTROL</text>
+  <text x="600" y="592" text-anchor="middle" fill="#8E9CB5" font-family="sans-serif" font-size="16">Engineered by Neal Frazier Tech (@1nc0gn30) • NullAI Platform</text>
+</svg>
