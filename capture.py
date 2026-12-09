@@ -135,6 +135,8 @@ class ScreenCaptureEngine:
         self._frame_lock = threading.Lock()
         self._spec_bgr: Optional[np.ndarray] = None
         self._spec_ts: float = 0.0
+        self._spec_seq: int = 0
+        self._term_seq: int = 1
         self._spec_running = False
         self._spec_thread: Optional[threading.Thread] = None
         self._last_backend = "telemetry-canvas"
@@ -173,9 +175,9 @@ class ScreenCaptureEngine:
         if "DBUS_SESSION_BUS_ADDRESS" not in env and os.path.exists(f"/run/user/{os.getuid()}/bus"):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/bus"
         while self._spec_running:
-            # Pause spectacle polling while 30fps PipeWire is actively streaming
-            if self.pipewire.get_latest_jpeg() is not None:
-                time.sleep(0.8)
+            # Pause spectacle polling while 60fps PipeWire H.264 or MJPEG is actively streaming
+            if self.pipewire.is_h264_active() or self.pipewire.get_latest_jpeg() is not None:
+                time.sleep(1.2)
                 continue
             try:
                 proc = subprocess.run(
@@ -194,9 +196,10 @@ class ScreenCaptureEngine:
                         with self._frame_lock:
                             self._spec_bgr = bgr
                             self._spec_ts = time.time()
+                            self._spec_seq += 1
             except Exception:
                 time.sleep(0.5)
-            time.sleep(0.06)
+            time.sleep(0.03)
 
     def run_terminal_command(self, command: str) -> Dict[str, Any]:
         """Execute a safe read/dev command for the floating 3D Zoth Terminal panel."""
@@ -225,6 +228,7 @@ class ScreenCaptureEngine:
             with self._term_lock:
                 for ln in lines:
                     self._term_lines.append(ln[:104])
+                self._term_seq += 1
             return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "lines": lines}
         except subprocess.TimeoutExpired:
             with self._term_lock:
@@ -235,13 +239,28 @@ class ScreenCaptureEngine:
                 self._term_lines.append(f"[error] {exc}")
             return {"ok": False, "error": str(exc)}
 
+    def get_frame_token(self, target: str) -> Tuple[int, int, int]:
+        """Lightweight change token so WebSocket JPEG fallback never floods duplicate static frames."""
+        tel = self.input_engine.telemetry
+        cursor_sig = (int(round(tel.cursor_u * 2000)) << 12) | int(round(tel.cursor_v * 2000))
+        if target == "terminal":
+            return (self._term_seq, tel.event_count, 0)
+        if target == "ops":
+            return (int(time.time() * 2), tel.event_count, 0)
+        with self._frame_lock:
+            seq = self._spec_seq
+        return (seq, tel.event_count, cursor_sig)
+
     def get_capture_status(self) -> Dict[str, Any]:
         pw = self.pipewire.status()
         with self._frame_lock:
             spec_age = round(time.time() - self._spec_ts, 2) if self._spec_ts > 0 else None
             spec_ready = self._spec_bgr is not None and (spec_age is not None and spec_age < 6.0)
+        active_backend = "pipewire-h264-60fps" if pw.get("h264_active") else (
+            "pipewire-mjpeg" if pw.get("active") else ("spectacle-live" if spec_ready else self._last_backend)
+        )
         return {
-            "active_backend": self._last_backend,
+            "active_backend": active_backend,
             "pipewire": pw,
             "spectacle_live": spec_ready,
             "spectacle_age_s": spec_age,
@@ -310,10 +329,10 @@ class ScreenCaptureEngine:
         rh, rw = roi.shape[:2]
         out_w = max(320, int(round(rw * scale)))
         out_h = max(180, int(round(rh * scale)))
-        # Cap maximum width to 1440px for fast wireless Quest decode
-        if out_w > 1440:
-            ratio = 1440.0 / out_w
-            out_w = 1440
+        # Allow full 1920px crisp native HD for razor-clear coding text in VR
+        if out_w > 1920:
+            ratio = 1920.0 / out_w
+            out_w = 1920
             out_h = max(180, int(round(out_h * ratio)))
 
         if (out_w, out_h) != (rw, rh):

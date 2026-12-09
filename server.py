@@ -29,7 +29,7 @@ from window_manager import WindowManager
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
 CERTS_DIR = BASE_DIR / ".certs"
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 TOKEN_TTL_SECONDS = 12 * 3600
 
 
@@ -335,20 +335,23 @@ def create_app(
         target: str = Query(default="desktop"),
         fps: int = Query(default=default_fps, ge=5, le=60),
         quality: int = Query(default=default_quality, ge=35, le=95),
-        scale: float = Query(default=0.75, ge=0.35, le=1.0),
+        scale: float = Query(default=1.0, ge=0.35, le=1.0),
+        codec: str = Query(default="jpeg"),
     ) -> None:
         if not auth.validate_token(token):
             await websocket.close(code=4401, reason="Unauthorized")
             return
 
         await websocket.accept()
-        cfg = {
+        cfg: Dict[str, Any] = {
             "target": target,
             "fps": max(5, min(60, fps)),
             "quality": max(35, min(95, quality)),
             "scale": max(0.35, min(1.0, scale)),
+            "codec": codec if codec in ("auto", "h264", "jpeg") else "jpeg",
         }
         stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
 
         async def _recv_controls() -> None:
             try:
@@ -366,13 +369,52 @@ def create_app(
                         cfg["scale"] = max(0.35, min(1.0, float(data["scale"])))
                     if "target" in data and isinstance(data["target"], str):
                         cfg["target"] = data["target"][:64]
+                    if "codec" in data and data["codec"] in ("auto", "h264", "jpeg"):
+                        cfg["codec"] = data["codec"]
             except (WebSocketDisconnect, RuntimeError):
                 stop_event.set()
 
         recv_task = asyncio.create_task(_recv_controls())
+        h264_sub = None
+        last_jpeg_token: Any = None
+        last_jpeg_sent_ts = 0.0
         try:
             while not stop_event.is_set():
+                want_h264 = (
+                    cfg["codec"] in ("auto", "h264")
+                    and cfg["target"] == "desktop"
+                    and capture_engine.pipewire.is_h264_active()
+                )
+                if want_h264:
+                    if h264_sub is None:
+                        h264_sub = capture_engine.pipewire.subscribe_h264(loop)
+                        await websocket.send_text(json.dumps(capture_engine.pipewire.get_h264_config()))
+                    try:
+                        unit = await asyncio.wait_for(h264_sub.queue.get(), timeout=0.45)
+                        await websocket.send_bytes(unit.to_packet())
+                    except asyncio.TimeoutError:
+                        continue
+                    continue
+
+                if h264_sub is not None:
+                    capture_engine.pipewire.unsubscribe_h264(h264_sub)
+                    h264_sub = None
+                    last_jpeg_token = None
+                    await websocket.send_text(json.dumps({"type": "mode_switch", "codec": "jpeg"}))
+
                 t0 = time.perf_counter()
+                now = time.time()
+                cur_token = capture_engine.get_frame_token(cfg["target"])
+                # Zero-bufferbloat change gating: skip re-sending identical static Spectacle JPEGs
+                if (
+                    not capture_engine.force_canvas
+                    and not dry_run
+                    and cur_token == last_jpeg_token
+                    and (now - last_jpeg_sent_ts) < 0.75
+                ):
+                    await asyncio.sleep(0.03)
+                    continue
+
                 frame, _backend = await asyncio.to_thread(
                     capture_engine.capture_jpeg,
                     cfg["target"],
@@ -380,12 +422,16 @@ def create_app(
                     cfg["scale"],
                 )
                 await websocket.send_bytes(frame)
+                last_jpeg_token = cur_token
+                last_jpeg_sent_ts = time.time()
                 elapsed = time.perf_counter() - t0
                 interval = 1.0 / max(5, cfg["fps"])
                 await asyncio.sleep(max(0.004, interval - elapsed))
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            if h264_sub is not None:
+                capture_engine.pipewire.unsubscribe_h264(h264_sub)
             stop_event.set()
             recv_task.cancel()
             try:

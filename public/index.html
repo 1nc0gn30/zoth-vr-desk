@@ -82,7 +82,7 @@
     <canvas id="vr-canvas" aria-label="Interactive curved virtual desktop 3D canvas"></canvas>
     <div id="stage-hint" class="stage-hint" aria-live="polite">
       <span class="hint-dot"></span>
-      <span id="stage-hint-text">Grip / Gold Bar: Move 3D • Trigger: Click • B/Y: Right-Click</span>
+      <span id="stage-hint-text">60fps H.264 • Bare Hands &amp; 3D Touch Keys • Grip/Pinch: Move</span>
     </div>
   </main>
 
@@ -99,7 +99,7 @@
       <div class="brand-text">
         <div class="brand-title-row">
           <h1>Zoth Spatial Desk</h1>
-          <span class="ver-badge">v2.0</span>
+          <span class="ver-badge">v3.0</span>
         </div>
         <div class="status-line">
           <span id="conn-dot" class="status-dot"></span>
@@ -204,10 +204,10 @@
       </div>
 
       <div class="card">
-        <div class="card-label">CAPTURE ENGINE &amp; 30FPS PIPEWIRE</div>
-        <p id="capture-backend-note" class="muted-note">Detecting Wayland/X11 capture backend…</p>
+        <div class="card-label">CAPTURE ENGINE &amp; 60FPS HARDWARE H.264</div>
+        <p id="capture-backend-note" class="muted-note">Detecting Wayland/PipeWire VA-API H.264 backend…</p>
         <div class="btn-row">
-          <button id="btn-pipewire-start" class="btn btn-cyan btn-sm" type="button">⚡ Enable 30fps PipeWire</button>
+          <button id="btn-pipewire-start" class="btn btn-cyan btn-sm" type="button">⚡ Enable 60fps H.264</button>
           <button id="btn-toggle-vrkbd-2" class="btn btn-ghost btn-sm" type="button">⌨ 3D Keyboard</button>
         </div>
       </div>
@@ -303,6 +303,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/static/vr_desk.js?v=2"></script>
+  <script type="module" src="/static/vr_desk.js?v=3"></script>
 </body>
 </html>

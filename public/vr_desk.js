@@ -1,23 +1,26 @@
 /**
- * Zoth Spatial Desk v2.0 — True 6DoF Grabbable Multi-Screen WebXR Virtual Desktop.
+ * Zoth Spatial Desk v3.0 — 60fps Hardware H.264 WebXR Virtual Desktop with Hand Tracking & Touchable 3D Keyboards.
  *
- * - Real live KDE Wayland desktop video (PipeWire 30fps + zero-prompt Spectacle Live)
- * - Sub-millisecond native Linux uinput Wayland mouse, drag, scroll & keyboard
- * - Every 3D screen (Main + Floating Wings) has a glowing Gold Grab Bar + Grip-anywhere 6DoF grab,
- *   smooth head-facing placement, Thumbstick depth/scale control, and two-hand pinch/grip scaling
- * - Floating In-VR 3D Diegetic Spatial Dock & 3D Grabbable Spatial Keyboard clickable inside
- *   BOTH Meta Quest 3S Passthrough MR (immersive-ar) and Studio Void (immersive-vr)
+ * - 60fps native 1920x1080 Hardware H.264 WebCodecs stream (Intel VA-API / NVENC over PipeWire) + 1.4x Quest XR supersampling
+ * - Zero-bufferbloat change-gated Spectacle live fallback until 1-click KDE ScreenCast approval (saved forever via persist_mode=2)
+ * - 25-joint Articulated WebXR Bare-Hand Tracking + Visible 3D Cyber-Hands for Touch Controllers + Pinch-to-Click / Pinch-to-Grab
+ * - Direct Physical Finger-Poke 3D Mechanical Keyboard with 4 live-switchable types (MECH 65%, SPLIT ERGO, HOLO GLASS, DEV DECK),
+ *   physical Z-travel spring physics, synthesized mechanical switch audio, and anti-bounce hysteresis
+ * - Sub-millisecond native Linux kernel uinput mouse, drag, scroll & keyboard
  * - Zero-error 2.5D curved-screen spatial canvas fallback in headless environments.
  */
 
 import * as THREE from '/static/vendor/three.module.js';
+import { H264StreamDecoder, isWebCodecsH264Supported, isZH26Packet } from '/static/h264_decoder.js?v=3';
+import { SpatialHandRig } from '/static/xr_hands.js?v=3';
+import { SpatialKeyboard3D } from '/static/xr_keyboard.js?v=3';
 
 const TOKEN_STORAGE_KEY = 'zoth_vr_desk_token_v2';
 
 const PRESETS = {
-  'low-latency': { fps: 30, quality: 60, scale: 0.68 },
-  'crisp': { fps: 24, quality: 78, scale: 0.85 },
-  'saver': { fps: 12, quality: 55, scale: 0.55 },
+  'low-latency': { fps: 60, quality: 82, scale: 1.0 },
+  'crisp': { fps: 60, quality: 88, scale: 1.0 },
+  'saver': { fps: 24, quality: 72, scale: 0.75 },
 };
 
 const state = {
@@ -38,27 +41,29 @@ const state = {
   streamWs: null,
   inputWs: null,
   reconnectTimer: null,
+  h264Decoder: null,
+  h264Active: false,
   mainFrameCanvas: document.createElement('canvas'),
   mainFrameReady: false,
   reticleUV: { u: 0.5, v: 0.5, active: false },
   panels: new Map(), // id -> SpatialPanel (includes 'main' + wings)
-  satellites: new Map(), // legacy alias for windows UI compatibility
+  satellites: new Map(),
   orbitYaw: 0,
   orbitPitch: 0.04,
   isDraggingOrbit: false,
-  desktopGrab: null, // { panel, plane, offset }
+  desktopGrab: null,
   lastDragX: 0,
   lastDragY: 0,
   lastMoveSentTs: 0,
   useWebGL: false,
   xrSession: null,
   xrMode: null,
-  kbdShift: false,
 };
 
-state.mainFrameCanvas.width = 1280;
-state.mainFrameCanvas.height = 720;
-const mainCtx2d = state.mainFrameCanvas.getContext('2d');
+// Native Full-HD 1920x1080 canvas for razor-clear coding text in Quest 3S!
+state.mainFrameCanvas.width = 1920;
+state.mainFrameCanvas.height = 1080;
+const mainCtx2d = state.mainFrameCanvas.getContext('2d', { alpha: false });
 
 // DOM References
 const canvasEl = document.getElementById('vr-canvas');
@@ -99,21 +104,21 @@ function drawBootstrapPlaceholder() {
   const h = state.mainFrameCanvas.height;
   mainCtx2d.fillStyle = '#090C14';
   mainCtx2d.fillRect(0, 0, w, h);
-  mainCtx2d.strokeStyle = 'rgba(212, 175, 55, 0.25)';
+  mainCtx2d.strokeStyle = 'rgba(212, 175, 55, 0.22)';
   mainCtx2d.lineWidth = 2;
-  for (let x = 0; x < w; x += 64) {
+  for (let x = 0; x < w; x += 96) {
     mainCtx2d.beginPath();
     mainCtx2d.moveTo(x, 0);
     mainCtx2d.lineTo(x, h);
     mainCtx2d.stroke();
   }
   mainCtx2d.fillStyle = '#F3F1EA';
-  mainCtx2d.font = 'bold 34px sans-serif';
+  mainCtx2d.font = 'bold 48px sans-serif';
   mainCtx2d.textAlign = 'center';
-  mainCtx2d.fillText('Zoth Spatial Desk v2.0 — Ready to Stream', w / 2, h / 2 - 14);
+  mainCtx2d.fillText('Zoth Spatial Desk v3.0 — 60fps Hardware H.264 Ready', w / 2, h / 2 - 20);
   mainCtx2d.fillStyle = '#D4AF37';
-  mainCtx2d.font = '20px monospace';
-  mainCtx2d.fillText('Unlock with 6-digit PIN in Wireless drawer • Hold Grip to move screens', w / 2, h / 2 + 26);
+  mainCtx2d.font = '26px monospace';
+  mainCtx2d.fillText('Unlock with 6-digit PIN • Bare Hands + Touchable 3D Keyboards', w / 2, h / 2 + 34);
 }
 drawBootstrapPlaceholder();
 
@@ -126,7 +131,7 @@ async function decodeBinaryFrameToCanvas(rawData, targetCanvas, targetCtx) {
       bmp.close();
       return true;
     } catch {
-      // Fall through to HTMLImageElement decoder
+      // Fallback to HTMLImageElement decoder
     }
   }
   return new Promise((resolve) => {
@@ -150,6 +155,37 @@ async function decodeBinaryFrameToCanvas(rawData, targetCanvas, targetCtx) {
   });
 }
 
+function mirrorH264ToSplitWings() {
+  for (const panel of state.panels.values()) {
+    if (panel.target === 'zoom:left') {
+      panel.ctx.drawImage(
+        state.mainFrameCanvas,
+        0, 0, state.mainFrameCanvas.width / 2, state.mainFrameCanvas.height,
+        0, 0, panel.canvas.width, panel.canvas.height
+      );
+      panel.frameReady = true;
+    } else if (panel.target === 'zoom:right') {
+      panel.ctx.drawImage(
+        state.mainFrameCanvas,
+        state.mainFrameCanvas.width / 2, 0, state.mainFrameCanvas.width / 2, state.mainFrameCanvas.height,
+        0, 0, panel.canvas.width, panel.canvas.height
+      );
+      panel.frameReady = true;
+    }
+  }
+}
+
+function countRenderedFrame() {
+  state.fpsCount++;
+  const now = performance.now();
+  if (now - state.fpsLastTs >= 1000) {
+    state.measuredFps = Math.round((state.fpsCount * 1000) / (now - state.fpsLastTs));
+    if (statFps) statFps.textContent = String(state.measuredFps);
+    state.fpsCount = 0;
+    state.fpsLastTs = now;
+  }
+}
+
 /* ============================================================================
  * 1. THREE.JS WEBGL / WEBXR ENGINE + 6DOF GRABBABLE SPATIAL PANELS
  * ============================================================================ */
@@ -165,14 +201,32 @@ let controllers = [];
 let ctxFallback = null;
 let spatialDock3D = null;
 let spatialKeyboard3D = null;
+let handRig = null;
 
-// Active per-controller 6DoF grab state
-const xrGrabs = new Map(); // ctrlIndex -> { panel, grabDist, localOffset, startScale }
-let twoHandGrab = null; // { panel, startHandDist, startScale }
-const prevButtonStates = new Map(); // `${idx}:${btnIdx}` -> boolean
+// Active per-source 6DoF grab state (key = 'ctrl:0', 'ctrl:1', 'hand:0', 'hand:1')
+const xrGrabs = new Map();
+let twoHandGrab = null; // { panel, keyA, keyB, startDist, startScale }
+const prevButtonStates = new Map();
+const handScreenDrag = new Map(); // handIdx -> target
+
+function pulseHaptic(handIdx, intensity = 0.32, durationMs = 22) {
+  if (!renderer || !renderer.xr.isPresenting || handIdx < 0) return;
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  let idx = 0;
+  for (const src of session.inputSources) {
+    if (idx === handIdx && src.gamepad && src.gamepad.hapticActuators && src.gamepad.hapticActuators[0]) {
+      try {
+        src.gamepad.hapticActuators[0].pulse(intensity, durationMs);
+      } catch {}
+      break;
+    }
+    idx++;
+  }
+}
 
 function createCurvedScreenGeometry(widthM, heightM, curveDeg) {
-  const segX = 56;
+  const segX = 64;
   const segY = 1;
   if (curveDeg < 2) {
     return new THREE.PlaneGeometry(widthM, heightM, segX, segY);
@@ -217,15 +271,12 @@ function makePillButtonTexture(text, bg, fg, border, widthPx = 256, heightPx = 7
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = false;
   tex.minFilter = THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
   return tex;
 }
 
-/**
- * SpatialPanel — Independent 6DoF movable, resizable, curvable 3D screen
- * with Apple-Vision-Pro-style Gold Grab Bar and inline size/curve/close pills.
- */
 class SpatialPanel {
   constructor({
     id,
@@ -254,16 +305,20 @@ class SpatialPanel {
     this.frameReady = true;
     this.ws = null;
     this.isGrabbed = false;
-    this.targetPos = position.clone();
 
     this.group = new THREE.Group();
     this.group.position.copy(position);
     this.group.userData = { panelId: id };
 
+    // Disable mipmaps + max anisotropic filtering so small code fonts stay razor sharp in Quest 3S!
     this.texture = new THREE.CanvasTexture(canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
+    this.texture.generateMipmaps = false;
     this.texture.minFilter = THREE.LinearFilter;
     this.texture.magFilter = THREE.LinearFilter;
+    if (renderer) {
+      this.texture.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+    }
 
     this.screenMesh = null;
     this.bezelMesh = null;
@@ -323,7 +378,6 @@ class SpatialPanel {
     }
     this.barButtons = [];
 
-    // Main Apple-Vision-Pro-style Gold Grab Pill Bar
     const barW = Math.min(0.62, Math.max(0.36, this.baseWidthM * 0.32));
     const barH = 0.068;
     const barTex = makePillButtonTexture(`✥  ${this.title.slice(0, 16)}`, '#151923', '#F4D06F', '#D4AF37', 380, 72);
@@ -333,7 +387,6 @@ class SpatialPanel {
     this.grabBarMesh.userData = { kind: 'grabbar', panel: this };
     this.handleGroup.add(this.grabBarMesh);
 
-    // Inline tactile pills flanking the Grab Bar: [-] [+] [Curve] [X]
     const btnSpec = [
       { label: '−', action: 'shrink', x: -barW / 2 - 0.065, bg: '#101521', fg: '#E2E8F0', bd: '#334155', w: 0.085 },
       { label: '+', action: 'grow', x: barW / 2 + 0.065, bg: '#101521', fg: '#E2E8F0', bd: '#334155', w: 0.085 },
@@ -400,7 +453,6 @@ class SpatialPanel {
   }
 
   faceViewerUpright(viewerPos) {
-    // Keep screen level horizontally while gently pitching toward the viewer's eyes
     const dx = viewerPos.x - this.group.position.x;
     const dz = viewerPos.z - this.group.position.z;
     const yaw = Math.atan2(dx, dz);
@@ -436,58 +488,62 @@ class SpatialPanel {
 }
 
 /* ============================================================================
- * 1B. FLOATING IN-VR 3D DIEGETIC DOCK & 3D GRABBABLE SPATIAL KEYBOARD
+ * 1B. FLOATING IN-VR 3D DIEGETIC SPATIAL DOCK (LASER & DIRECT POKE READY)
  * ============================================================================ */
 
 class SpatialDock3D {
   constructor() {
     this.group = new THREE.Group();
-    this.group.position.set(0, 0.86, -1.35);
+    this.group.position.set(0, 0.86, -1.25);
     this.group.rotation.x = -0.32;
     this.buttons = [];
+    this.pwBtn = null;
+    this.pwLive = false;
     this.grabBar = null;
+    this.lastPokeTs = 0;
+    this._tmpLocal = new THREE.Vector3();
     this.build();
     if (scene) scene.add(this.group);
   }
 
   build() {
     const items = [
+      { id: 'pipewire', label: '⚡ 60fps H.264', bg: '#211909', fg: '#FBBF24', bd: '#F59E0B' },
+      { id: 'keyboard', label: '⌨ 3D Keys', bg: '#102721', fg: '#34D399', bd: '#059669' },
+      { id: 'kbdstyle', label: '✦ Key Style', bg: '#141B2D', fg: '#00E5FF', bd: '#0284C7' },
       { id: 'terminal', label: '+ Terminal', bg: '#131D2E', fg: '#F4D06F', bd: '#D4AF37' },
       { id: 'ops', label: '+ Ops HUD', bg: '#0E202B', fg: '#38BDF8', bd: '#0284C7' },
-      { id: 'split', label: '+ Split Wings', bg: '#131D2E', fg: '#E2E8F0', bd: '#475569' },
-      { id: 'keyboard', label: '⌨ 3D Keys', bg: '#122620', fg: '#34D399', bd: '#059669' },
+      { id: 'split', label: '+ Split L/R', bg: '#131D2E', fg: '#E2E8F0', bd: '#475569' },
       { id: 'recenter', label: '⌖ Recenter', bg: '#1A1C26', fg: '#F5F5F2', bd: '#64748B' },
-      { id: 'pipewire', label: '⚡ 30fps PW', bg: '#1B1810', fg: '#FBBF24', bd: '#D97706' },
       { id: 'exit', label: '✕ Exit XR', bg: '#261216', fg: '#F87171', bd: '#991B1B' },
     ];
 
-    const btnW = 0.21;
+    const btnW = 0.195;
     const btnH = 0.068;
-    const gap = 0.016;
+    const gap = 0.014;
     const totalW = items.length * btnW + (items.length - 1) * gap;
 
-    // Translucent obsidian dock backing plate
     const plate = new THREE.Mesh(
       new THREE.PlaneGeometry(totalW + 0.07, btnH + 0.055),
-      new THREE.MeshBasicMaterial({ color: 0x090c14, transparent: true, opacity: 0.86, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0x090c14, transparent: true, opacity: 0.88, side: THREE.DoubleSide })
     );
     plate.position.z = -0.008;
     this.group.add(plate);
 
     items.forEach((it, idx) => {
-      const tex = makePillButtonTexture(it.label, it.bg, it.fg, it.bd, 230, 74);
+      const tex = makePillButtonTexture(it.label, it.bg, it.fg, it.bd, 236, 74);
       const mesh = new THREE.Mesh(
         new THREE.PlaneGeometry(btnW, btnH),
         new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide })
       );
       const x = -totalW / 2 + btnW / 2 + idx * (btnW + gap);
       mesh.position.set(x, 0, 0);
-      mesh.userData = { kind: 'dock-btn', action: it.id, dock: this };
+      mesh.userData = { kind: 'dock-btn', action: it.id, dock: this, halfW: btnW * 0.5, halfH: btnH * 0.5 };
       this.group.add(mesh);
       this.buttons.push(mesh);
+      if (it.id === 'pipewire') this.pwBtn = mesh;
     });
 
-    // Mini grab bar under the dock so user can reposition dock anywhere in VR
     const gTex = makePillButtonTexture('✥ Move Dock', '#121620', '#D4AF37', '#665218', 220, 56);
     this.grabBar = new THREE.Mesh(
       new THREE.PlaneGeometry(0.24, 0.044),
@@ -498,145 +554,60 @@ class SpatialDock3D {
     this.group.add(this.grabBar);
   }
 
+  setPipeWireActive(active) {
+    if (this.pwLive === active || !this.pwBtn) return;
+    this.pwLive = active;
+    const tex = active
+      ? makePillButtonTexture('⚡ 60fps LIVE', '#0C2A1E', '#34D399', '#10B981', 236, 74)
+      : makePillButtonTexture('⚡ 60fps H.264', '#211909', '#FBBF24', '#F59E0B', 236, 74);
+    this.pwBtn.material.map?.dispose();
+    this.pwBtn.material.map = tex;
+    this.pwBtn.material.needsUpdate = true;
+  }
+
+  checkDirectPoke(pokeTips) {
+    if (!this.group.visible || !pokeTips || pokeTips.length === 0) return;
+    const now = performance.now();
+    if (now - this.lastPokeTs < 380) return;
+    this.group.updateWorldMatrix(true, false);
+    for (const tip of pokeTips) {
+      this._tmpLocal.copy(tip.pos);
+      this.group.worldToLocal(this._tmpLocal);
+      if (Math.abs(this._tmpLocal.z) > 0.025) continue;
+      for (const btn of this.buttons) {
+        const dx = Math.abs(this._tmpLocal.x - btn.position.x);
+        const dy = Math.abs(this._tmpLocal.y - btn.position.y);
+        if (dx <= btn.userData.halfW && dy <= btn.userData.halfH) {
+          this.lastPokeTs = now;
+          pulseHaptic(tip.handIndex, 0.4, 24);
+          handleDockAction(btn.userData.action);
+          return;
+        }
+      }
+    }
+  }
+
   getInteractiveMeshes() {
     return this.group.visible ? [...this.buttons, this.grabBar] : [];
   }
 }
 
-class SpatialKeyboard3D {
-  constructor() {
-    this.group = new THREE.Group();
-    this.group.position.set(0, 1.04, -1.02);
-    this.group.rotation.x = -0.45;
-    this.group.visible = false;
-    this.keyMeshes = [];
-    this.grabBar = null;
-    this.build();
-    if (scene) scene.add(this.group);
-  }
-
-  build() {
-    while (this.group.children.length > 0) this.group.remove(this.group.children[0]);
-    this.keyMeshes = [];
-
-    const rows = [
-      [
-        { l: 'Esc', k: 'Escape', w: 1.2 },
-        { l: '1', t: '1' }, { l: '2', t: '2' }, { l: '3', t: '3' }, { l: '4', t: '4' },
-        { l: '5', t: '5' }, { l: '6', t: '6' }, { l: '7', t: '7' }, { l: '8', t: '8' },
-        { l: '9', t: '9' }, { l: '0', t: '0' }, { l: '-', t: '-' }, { l: '⌫', k: 'BackSpace', w: 1.5 },
-      ],
-      [
-        { l: 'Tab', k: 'Tab', w: 1.2 },
-        { l: 'q', t: 'q' }, { l: 'w', t: 'w' }, { l: 'e', t: 'e' }, { l: 'r', t: 'r' },
-        { l: 't', t: 't' }, { l: 'y', t: 'y' }, { l: 'u', t: 'u' }, { l: 'i', t: 'i' },
-        { l: 'o', t: 'o' }, { l: 'p', t: 'p' }, { l: '/', t: '/' }, { l: 'Enter', k: 'Return', w: 1.5 },
-      ],
-      [
-        { l: 'Shift', action: 'shift', w: 1.4 },
-        { l: 'a', t: 'a' }, { l: 's', t: 's' }, { l: 'd', t: 'd' }, { l: 'f', t: 'f' },
-        { l: 'g', t: 'g' }, { l: 'h', t: 'h' }, { l: 'j', t: 'j' }, { l: 'k', t: 'k' },
-        { l: 'l', t: 'l' }, { l: '.', t: '.' }, { l: ':', t: ':' }, { l: '↑', k: 'Up', w: 1.1 },
-      ],
-      [
-        { l: 'Ctrl+C', k: 'ctrl+c', w: 1.5 },
-        { l: 'z', t: 'z' }, { l: 'x', t: 'x' }, { l: 'c', t: 'c' }, { l: 'v', t: 'v' },
-        { l: 'b', t: 'b' }, { l: 'n', t: 'n' }, { l: 'm', t: 'm' }, { l: '_', t: '_' },
-        { l: '←', k: 'Left' }, { l: '↓', k: 'Down' }, { l: '→', k: 'Right' },
-      ],
-      [
-        { l: 'Super', k: 'Super_L', w: 1.5 },
-        { l: 'Alt+Tab', k: 'alt+Tab', w: 1.7 },
-        { l: 'SPACE', k: 'space', w: 5.0 },
-        { l: 'Ctrl+V', k: 'ctrl+v', w: 1.6 },
-        { l: 'Close', action: 'close', w: 1.6 },
-      ],
-    ];
-
-    const unit = 0.068;
-    const gap = 0.008;
-    const rowH = 0.062;
-    const boardW = 14.2 * unit;
-    const boardH = rows.length * (rowH + gap) + 0.06;
-
-    const back = new THREE.Mesh(
-      new THREE.PlaneGeometry(boardW + 0.06, boardH),
-      new THREE.MeshBasicMaterial({ color: 0x090c14, transparent: true, opacity: 0.92, side: THREE.DoubleSide })
-    );
-    back.position.z = -0.008;
-    this.group.add(back);
-
-    const border = new THREE.LineSegments(
-      new THREE.EdgesGeometry(new THREE.PlaneGeometry(boardW + 0.06, boardH)),
-      new THREE.LineBasicMaterial({ color: 0xd4af37 })
-    );
-    border.position.z = -0.005;
-    this.group.add(border);
-
-    rows.forEach((row, rIdx) => {
-      const totalUnits = row.reduce((acc, k) => acc + (k.w || 1), 0);
-      const rowW = totalUnits * unit + (row.length - 1) * gap;
-      let cursorX = -rowW / 2;
-      const y = boardH / 2 - 0.055 - rIdx * (rowH + gap);
-
-      for (const spec of row) {
-        const kw = (spec.w || 1) * unit;
-        const displayLabel = spec.t && state.kbdShift ? spec.t.toUpperCase() : spec.l;
-        const isSpecial = Boolean(spec.k || spec.action);
-        const bg = spec.action === 'shift' && state.kbdShift
-          ? '#D4AF37'
-          : spec.action === 'close'
-            ? '#2A1215'
-            : isSpecial
-              ? '#142033'
-              : '#101521';
-        const fg = spec.action === 'shift' && state.kbdShift ? '#080B0A' : isSpecial ? '#F4D06F' : '#F5F5F2';
-        const bd = isSpecial ? '#5E4B16' : '#2B364E';
-        const tex = makePillButtonTexture(displayLabel, bg, fg, bd, Math.round(kw * 1400), 82);
-        const mesh = new THREE.Mesh(
-          new THREE.PlaneGeometry(kw, rowH),
-          new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide })
-        );
-        mesh.position.set(cursorX + kw / 2, y, 0);
-        mesh.userData = { kind: 'kbd-key', spec, label: displayLabel };
-        this.group.add(mesh);
-        this.keyMeshes.push(mesh);
-        cursorX += kw + gap;
-      }
-    });
-
-    const gTex = makePillButtonTexture('✥ Grab Keyboard', '#141923', '#D4AF37', '#D4AF37', 260, 56);
-    this.grabBar = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.32, 0.048),
-      new THREE.MeshBasicMaterial({ map: gTex, transparent: true, side: THREE.DoubleSide })
-    );
-    this.grabBar.position.set(0, -boardH / 2 - 0.04, 0);
-    this.grabBar.userData = { kind: 'grab-group', targetGroup: this.group, label: 'VR Keyboard' };
-    this.group.add(this.grabBar);
-  }
-
-  toggle(forceState) {
-    this.group.visible = typeof forceState === 'boolean' ? forceState : !this.group.visible;
-    if (this.group.visible && camera) {
-      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-      fwd.y = 0;
-      if (fwd.lengthSq() < 0.001) fwd.set(0, 0, -1);
-      fwd.normalize();
-      this.group.position.copy(camera.position).addScaledVector(fwd, 0.92);
-      this.group.position.y = Math.max(0.75, camera.position.y - 0.36);
-      this.group.lookAt(camera.position.x, camera.position.y, camera.position.z);
-    }
-    showToast(this.group.visible ? '3D VR Keyboard Opened' : '3D VR Keyboard Hidden');
-  }
-
-  getInteractiveMeshes() {
-    return this.group.visible ? [...this.keyMeshes, this.grabBar] : [];
-  }
-}
-
 /* ============================================================================
- * 1C. WEBGL / WEBXR BOOTSTRAP & 6DOF GRAB / RAYCASTING LOOP
+ * 1C. WEBGL / WEBXR BOOTSTRAP, HANDS, 6DOF GRAB & RAYCASTING LOOP
  * ============================================================================ */
+
+function getCurrentHeadTransform() {
+  if (renderer && renderer.xr.isPresenting && camera) {
+    const xrCam = renderer.xr.getCamera(camera);
+    const pos = new THREE.Vector3().setFromMatrixPosition(xrCam.matrixWorld);
+    const quat = new THREE.Quaternion().setFromRotationMatrix(xrCam.matrixWorld);
+    return { pos, quat };
+  }
+  return {
+    pos: camera ? camera.position.clone() : new THREE.Vector3(0, 1.48, 0.35),
+    quat: camera ? camera.quaternion.clone() : new THREE.Quaternion(),
+  };
+}
 
 function tryInitWebGL() {
   let gl = null;
@@ -663,11 +634,11 @@ function tryInitWebGL() {
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x07080d);
 
-  camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.08, 60);
+  camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.05, 60);
   camera.position.set(0, 1.48, 0.35);
 
-  scene.add(new THREE.HemisphereLight(0xeef6ff, 0x1a1e2e, 0.95));
-  const rim = new THREE.DirectionalLight(0xd4af37, 0.85);
+  scene.add(new THREE.HemisphereLight(0xeef6ff, 0x1a1e2e, 1.1));
+  const rim = new THREE.DirectionalLight(0xd4af37, 0.95);
   rim.position.set(2.5, 4.0, 2.0);
   scene.add(rim);
 
@@ -683,7 +654,6 @@ function tryInitWebGL() {
   studioRing.position.y = 0.005;
   scene.add(studioRing);
 
-  // Create main grabbable curved desktop panel
   const diagM = state.screenInches * 0.0254;
   const aspect = 16 / 9;
   const heightM = diagM / Math.sqrt(aspect * aspect + 1);
@@ -704,12 +674,26 @@ function tryInitWebGL() {
   });
   state.panels.set('main', mainPanel);
 
-  // Floating 3D Diegetic Dock & 3D Grabbable Keyboard (shown during XR, and toggleable in preview)
   spatialDock3D = new SpatialDock3D();
-  spatialDock3D.group.visible = false; // Visible immediately on Enter VR / Passthrough MR
-  spatialKeyboard3D = new SpatialKeyboard3D();
+  spatialDock3D.group.visible = false;
 
-  // Glowing reticle dot
+  spatialKeyboard3D = new SpatialKeyboard3D(scene, {
+    onType: (text, handIdx) => {
+      pulseHaptic(handIdx, 0.28, 18);
+      sendInput({ type: 'type', text });
+    },
+    onKey: (key, handIdx) => {
+      pulseHaptic(handIdx, 0.38, 24);
+      sendInput({ type: 'key', key });
+    },
+    onStyleChange: (meta) => {
+      showToast(`3D Keyboard: ${meta.label}`);
+    },
+    onClose: () => {
+      showToast('3D Keyboard hidden');
+    },
+  });
+
   reticleMesh = new THREE.Mesh(
     new THREE.RingGeometry(0.011, 0.02, 32),
     new THREE.MeshBasicMaterial({ color: 0x00e5ff, side: THREE.DoubleSide, transparent: true, opacity: 0.95, depthTest: false })
@@ -721,9 +705,16 @@ function tryInitWebGL() {
   raycaster = new THREE.Raycaster();
   setupXRControllers();
 
+  // Initialize 25-Joint WebXR Hand Tracking + Visible Controller Cyber-Hands
+  handRig = new SpatialHandRig(renderer, scene, controllers, {
+    onPinchStart: handleHandPinchStart,
+    onPinchEnd: handleHandPinchEnd,
+    onRightPinch: () => sendInput({ type: 'click', button: 'right' }),
+  });
+
   state.useWebGL = true;
   updateCameraFovForViewport();
-  if (statEngine) statEngine.textContent = 'WebGL / XR';
+  if (statEngine) statEngine.textContent = isWebCodecsH264Supported() ? 'XR · H.264' : 'WebGL / XR';
   renderer.setAnimationLoop(renderWebGLFrame);
   return true;
 }
@@ -753,58 +744,134 @@ function getControllerRay(ctrl) {
   return { origin, dir };
 }
 
-function raycastController(ctrl) {
-  const { origin, dir } = getControllerRay(ctrl);
+function raycastRay(origin, dir) {
   raycaster.ray.origin.copy(origin);
   raycaster.ray.direction.copy(dir);
   const hits = raycaster.intersectObjects(getAllInteractiveMeshes(), false);
   return hits.length > 0 ? hits[0] : null;
 }
 
-function beginXRGrab(ctrlIdx, ctrl, panelOrGroup, hitPoint) {
+function raycastController(ctrl) {
   const { origin, dir } = getControllerRay(ctrl);
+  return raycastRay(origin, dir);
+}
+
+function getGrabSourceRay(source) {
+  if (source.isHand) {
+    return { origin: source.hand.aimOrigin.clone(), dir: source.hand.aimDir.clone() };
+  }
+  return getControllerRay(source.ctrl);
+}
+
+function getGrabSourceWorldPos(source) {
+  if (source.isHand) return source.hand.pinchMidPos.clone();
+  return new THREE.Vector3().setFromMatrixPosition(source.ctrl.matrixWorld);
+}
+
+function beginXRGrab(grabKey, source, panelOrGroup, hitPoint) {
+  const { origin, dir } = getGrabSourceRay(source);
   const targetObj = panelOrGroup instanceof SpatialPanel ? panelOrGroup.group : panelOrGroup;
-  const grabDist = Math.max(0.55, Math.min(3.8, origin.distanceTo(hitPoint)));
+  const grabDist = Math.max(0.42, Math.min(3.8, origin.distanceTo(hitPoint)));
   const rayTip = origin.clone().addScaledVector(dir, grabDist);
   const localOffset = targetObj.position.clone().sub(rayTip);
 
   if (panelOrGroup instanceof SpatialPanel) {
     panelOrGroup.setGrabHighlight(true);
   }
-  xrGrabs.set(ctrlIdx, {
+  xrGrabs.set(grabKey, {
+    source,
     panel: panelOrGroup instanceof SpatialPanel ? panelOrGroup : null,
     targetGroup: targetObj,
     grabDist,
     localOffset,
   });
 
-  // Detect two-hand pinch/grip scaling if BOTH controllers grab the same SpatialPanel
-  if (panelOrGroup instanceof SpatialPanel && xrGrabs.size === 2) {
-    const g0 = xrGrabs.get(0);
-    const g1 = xrGrabs.get(1);
-    if (g0 && g1 && g0.panel === g1.panel) {
-      const p0 = new THREE.Vector3().setFromMatrixPosition(controllers[0].matrixWorld);
-      const p1 = new THREE.Vector3().setFromMatrixPosition(controllers[1].matrixWorld);
+  // Detect two-hand pinch/grip scaling on the same SpatialPanel
+  if (panelOrGroup instanceof SpatialPanel) {
+    const matching = Array.from(xrGrabs.entries()).filter(([, g]) => g.panel === panelOrGroup);
+    if (matching.length === 2) {
+      const [keyA, gA] = matching[0];
+      const [keyB, gB] = matching[1];
+      const pA = getGrabSourceWorldPos(gA.source);
+      const pB = getGrabSourceWorldPos(gB.source);
       twoHandGrab = {
-        panel: g0.panel,
-        startHandDist: Math.max(0.08, p0.distanceTo(p1)),
-        startScale: g0.panel.scaleFactor,
+        panel: panelOrGroup,
+        keyA,
+        keyB,
+        startDist: Math.max(0.08, pA.distanceTo(pB)),
+        startScale: panelOrGroup.scaleFactor,
       };
     }
   }
 }
 
-function endXRGrab(ctrlIdx) {
-  const g = xrGrabs.get(ctrlIdx);
+function endXRGrab(grabKey) {
+  const g = xrGrabs.get(grabKey);
   if (!g) return;
-  xrGrabs.delete(ctrlIdx);
-  if (twoHandGrab && g.panel === twoHandGrab.panel) {
+  xrGrabs.delete(grabKey);
+  if (twoHandGrab && (twoHandGrab.keyA === grabKey || twoHandGrab.keyB === grabKey)) {
     twoHandGrab = null;
   }
   if (g.panel) {
     const stillHeld = Array.from(xrGrabs.values()).some((x) => x.panel === g.panel);
     if (!stillHeld) g.panel.setGrabHighlight(false);
   }
+}
+
+function handleHandPinchStart(hand) {
+  const hit = raycastRay(hand.aimOrigin, hand.aimDir);
+  if (!hit) return;
+  const ud = hit.object.userData || {};
+  const grabKey = `hand:${hand.index}`;
+  if (ud.kind === 'grabbar' && ud.panel) {
+    beginXRGrab(grabKey, { isHand: true, hand }, ud.panel, hit.point);
+    return;
+  }
+  if (ud.kind === 'grab-group' && ud.targetGroup) {
+    beginXRGrab(grabKey, { isHand: true, hand }, ud.targetGroup, hit.point);
+    return;
+  }
+  if (ud.kind === 'panel-btn' && ud.panel) {
+    handlePanelBarAction(ud.panel, ud.action);
+    return;
+  }
+  if (ud.kind === 'dock-btn') {
+    handleDockAction(ud.action);
+    return;
+  }
+  if ((ud.kind === 'kbd-key' || ud.kind === 'kbd-style') && spatialKeyboard3D) {
+    spatialKeyboard3D.triggerByLaser(hit.object, hand.index);
+    return;
+  }
+  if (ud.kind === 'screen' && hit.uv) {
+    const target = ud.target || 'desktop';
+    handScreenDrag.set(hand.index, target);
+    sendInput({ type: 'mousedown', button: 'left', u: hit.uv.x, v: 1 - hit.uv.y, target });
+  }
+}
+
+function handleHandPinchEnd(hand) {
+  const grabKey = `hand:${hand.index}`;
+  if (xrGrabs.has(grabKey)) {
+    endXRGrab(grabKey);
+    return;
+  }
+  if (handScreenDrag.has(hand.index)) {
+    const target = handScreenDrag.get(hand.index);
+    handScreenDrag.delete(hand.index);
+    const hit = raycastRay(hand.aimOrigin, hand.aimDir);
+    if (hit && hit.uv && hit.object.userData?.kind === 'screen') {
+      sendInput({ type: 'mouseup', button: 'left', u: hit.uv.x, v: 1 - hit.uv.y, target });
+    } else {
+      sendInput({ type: 'mouseup', button: 'left', target });
+    }
+  }
+}
+
+function toggleKeyboardWithHead(forceState) {
+  if (!spatialKeyboard3D) return;
+  const opened = spatialKeyboard3D.toggle(forceState, getCurrentHeadTransform());
+  showToast(opened ? `3D ${spatialKeyboard3D.getStyleMeta().label} ready — poke keys with fingers!` : '3D Keyboard hidden');
 }
 
 function handleDockAction(action) {
@@ -816,7 +883,12 @@ function handleDockAction(action) {
     toggleWingScreen('zoom:left', 'Left Wing', 0x38bdf8, new THREE.Vector3(-1.5, 1.48, -1.35));
     toggleWingScreen('zoom:right', 'Right Wing', 0xf4d06f, new THREE.Vector3(1.5, 1.48, -1.35));
   } else if (action === 'keyboard') {
-    if (spatialKeyboard3D) spatialKeyboard3D.toggle();
+    toggleKeyboardWithHead();
+  } else if (action === 'kbdstyle') {
+    if (spatialKeyboard3D) {
+      if (!spatialKeyboard3D.group.visible) toggleKeyboardWithHead(true);
+      spatialKeyboard3D.cycleStyle();
+    }
   } else if (action === 'recenter') {
     recenterWorkspaceToHead();
   } else if (action === 'pipewire') {
@@ -833,68 +905,51 @@ function handlePanelBarAction(panel, action) {
   else if (action === 'close' && panel.closable) removeWingScreen(panel.id);
 }
 
-function handleSpatialKeyTap(spec) {
-  if (spec.action === 'close') {
-    if (spatialKeyboard3D) spatialKeyboard3D.toggle(false);
-    return;
-  }
-  if (spec.action === 'shift') {
-    state.kbdShift = !state.kbdShift;
-    if (spatialKeyboard3D) spatialKeyboard3D.build();
-    return;
-  }
-  if (spec.k) {
-    sendInput({ type: 'key', key: spec.k });
-  } else if (spec.t) {
-    const ch = state.kbdShift ? spec.t.toUpperCase() : spec.t;
-    sendInput({ type: 'type', text: ch });
-    if (state.kbdShift) {
-      state.kbdShift = false;
-      if (spatialKeyboard3D) spatialKeyboard3D.build();
-    }
-  }
-}
-
 function setupXRControllers() {
   if (!renderer || !scene) return;
   controllers = [0, 1].map((index) => {
     const ctrl = renderer.xr.getController(index);
     const lineGeo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, 0, -0.095),
       new THREE.Vector3(0, 0, -3.5),
     ]);
     const lineMat = new THREE.LineBasicMaterial({
       color: index === 0 ? 0x00e5ff : 0xd4af37,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.78,
     });
     const laser = new THREE.Line(lineGeo, lineMat);
     ctrl.userData = { index, laser, activeScreenHit: null };
     ctrl.add(laser);
 
-    // TRIGGER PRESS: Click screen, OR grab Gold Grab Bar, OR tap Dock / 3D Keyboard!
+    const grabKey = `ctrl:${index}`;
+
     ctrl.addEventListener('selectstart', () => {
+      // Ignore synthetic controller selectstart when bare-hand pinch already handles this hand
+      if (handRig && handRig.hands[index] && handRig.hands[index].bareActive) return;
       const hit = raycastController(ctrl);
       if (!hit) return;
       const ud = hit.object.userData || {};
       if (ud.kind === 'grabbar' && ud.panel) {
-        beginXRGrab(index, ctrl, ud.panel, hit.point);
+        beginXRGrab(grabKey, { isHand: false, ctrl }, ud.panel, hit.point);
         return;
       }
       if (ud.kind === 'grab-group' && ud.targetGroup) {
-        beginXRGrab(index, ctrl, ud.targetGroup, hit.point);
+        beginXRGrab(grabKey, { isHand: false, ctrl }, ud.targetGroup, hit.point);
         return;
       }
       if (ud.kind === 'panel-btn' && ud.panel) {
+        pulseHaptic(index, 0.35, 20);
         handlePanelBarAction(ud.panel, ud.action);
         return;
       }
       if (ud.kind === 'dock-btn') {
+        pulseHaptic(index, 0.35, 20);
         handleDockAction(ud.action);
         return;
       }
-      if (ud.kind === 'kbd-key' && ud.spec) {
-        handleSpatialKeyTap(ud.spec);
+      if ((ud.kind === 'kbd-key' || ud.kind === 'kbd-style') && spatialKeyboard3D) {
+        spatialKeyboard3D.triggerByLaser(hit.object, index);
         return;
       }
       if (ud.kind === 'screen' && hit.uv) {
@@ -910,8 +965,8 @@ function setupXRControllers() {
     });
 
     ctrl.addEventListener('selectend', () => {
-      if (xrGrabs.has(index)) {
-        endXRGrab(index);
+      if (xrGrabs.has(grabKey)) {
+        endXRGrab(grabKey);
         return;
       }
       if (ctrl.userData.activeScreenHit) {
@@ -926,20 +981,19 @@ function setupXRControllers() {
       }
     });
 
-    // GRIP (SQUEEZE) ANYWHERE ON A SCREEN: Instant 6DoF Grab & Move!
     ctrl.addEventListener('squeezestart', () => {
       const hit = raycastController(ctrl);
       if (!hit) return;
       const ud = hit.object.userData || {};
       if (ud.panel) {
-        beginXRGrab(index, ctrl, ud.panel, hit.point);
+        beginXRGrab(grabKey, { isHand: false, ctrl }, ud.panel, hit.point);
       } else if (ud.targetGroup) {
-        beginXRGrab(index, ctrl, ud.targetGroup, hit.point);
+        beginXRGrab(grabKey, { isHand: false, ctrl }, ud.targetGroup, hit.point);
       }
     });
 
     ctrl.addEventListener('squeezeend', () => {
-      endXRGrab(index);
+      endXRGrab(grabKey);
     });
 
     scene.add(ctrl);
@@ -948,57 +1002,110 @@ function setupXRControllers() {
 }
 
 let lastXRScrollTs = 0;
-function pollXRControllers() {
+function pollXRInputs() {
   if (!renderer || !renderer.xr.isPresenting) return;
   const session = renderer.xr.getSession();
   const now = performance.now();
-  const xrCam = renderer.xr.getCamera(camera);
-  const headPos = new THREE.Vector3().setFromMatrixPosition(xrCam.matrixWorld);
+  const { pos: headPos } = getCurrentHeadTransform();
 
-  // 1. Two-Hand Pinch / Grip Resize
-  if (twoHandGrab && controllers.length >= 2) {
-    const p0 = new THREE.Vector3().setFromMatrixPosition(controllers[0].matrixWorld);
-    const p1 = new THREE.Vector3().setFromMatrixPosition(controllers[1].matrixWorld);
-    const curDist = Math.max(0.08, p0.distanceTo(p1));
-    const ratio = curDist / twoHandGrab.startHandDist;
-    twoHandGrab.panel.setScale(twoHandGrab.startScale * ratio);
+  // 1. Update 25-Joint WebXR Bare Hands + Controller Cyber-Hands + Direct Finger-Poke Tips
+  const pokeTips = handRig ? handRig.update(headPos) : [];
+  if (spatialKeyboard3D) spatialKeyboard3D.updatePokeAndSprings(pokeTips);
+  if (spatialDock3D) spatialDock3D.checkDirectPoke(pokeTips);
+
+  // 2. Two-Hand Pinch / Grip Resize
+  if (twoHandGrab) {
+    const gA = xrGrabs.get(twoHandGrab.keyA);
+    const gB = xrGrabs.get(twoHandGrab.keyB);
+    if (gA && gB) {
+      const pA = getGrabSourceWorldPos(gA.source);
+      const pB = getGrabSourceWorldPos(gB.source);
+      const curDist = Math.max(0.08, pA.distanceTo(pB));
+      twoHandGrab.panel.setScale(twoHandGrab.startScale * (curDist / twoHandGrab.startDist));
+    }
   }
 
-  // 2. Single-Hand 6DoF Screen Repositioning (smoothly damped + stays upright facing viewer!)
-  for (const [ctrlIdx, grab] of xrGrabs.entries()) {
-    const ctrl = controllers[ctrlIdx];
-    if (!ctrl) continue;
-    const { origin, dir } = getControllerRay(ctrl);
+  // 3. Single-Hand 6DoF Screen/Keyboard/Dock Repositioning (works for BOTH Bare Hand Pinch & Controller Grip!)
+  for (const [, grab] of xrGrabs.entries()) {
+    const { origin, dir } = getGrabSourceRay(grab.source);
     const desired = origin.clone().addScaledVector(dir, grab.grabDist).add(grab.localOffset);
-    grab.targetGroup.position.lerp(desired, 0.32);
+    grab.targetGroup.position.lerp(desired, 0.34);
     if (grab.panel) {
       grab.panel.faceViewerUpright(headPos);
+    } else if (spatialKeyboard3D && grab.targetGroup === spatialKeyboard3D.group) {
+      const dx = headPos.x - grab.targetGroup.position.x;
+      const dz = headPos.z - grab.targetGroup.position.z;
+      grab.targetGroup.rotation.order = 'YXZ';
+      grab.targetGroup.rotation.y = Math.atan2(dx, dz);
+      grab.targetGroup.rotation.x = -0.50;
     } else {
       grab.targetGroup.lookAt(headPos.x, headPos.y, headPos.z);
     }
   }
 
-  // 3. Laser Raycasting, Dynamic Beam Length, Reticle & Cursor Movement
+  // 4. Bare-Hand Aim Rays + Laser Raycasting + 90fps Reticle + Cursor Movement
   let reticlePlaced = false;
+
+  if (handRig) {
+    for (const h of handRig.getActiveBareHands()) {
+      const grabKey = `hand:${h.index}`;
+      if (xrGrabs.has(grabKey)) {
+        handRig.updateHandRayVisual(h, xrGrabs.get(grabKey).grabDist, 0xf4d06f);
+        continue;
+      }
+      const hit = raycastRay(h.aimOrigin, h.aimDir);
+      if (hit) {
+        const kind = hit.object.userData?.kind || 'screen';
+        const col = kind === 'grabbar' || kind === 'grab-group'
+          ? 0xf4d06f
+          : kind === 'dock-btn' || kind === 'kbd-key' || kind === 'kbd-style' || kind === 'panel-btn'
+            ? 0x34d399
+            : 0x00e5ff;
+        handRig.updateHandRayVisual(h, hit.distance, col);
+        if (!reticlePlaced) {
+          reticlePlaced = true;
+          reticleMesh.visible = true;
+          reticleMesh.position.copy(hit.point);
+          reticleMesh.material.color.setHex(col);
+          reticleMesh.lookAt(headPos);
+        }
+        if (kind === 'screen' && hit.uv && now - state.lastMoveSentTs > 16) {
+          state.lastMoveSentTs = now;
+          sendInput({ type: 'move', u: hit.uv.x, v: 1 - hit.uv.y, target: hit.object.userData.target || 'desktop' });
+        }
+      } else {
+        handRig.updateHandRayVisual(h, 1.8, h.accentHex);
+      }
+    }
+  }
+
   for (const ctrl of controllers) {
     const idx = ctrl.userData.index;
     const laser = ctrl.userData.laser;
-    const isGrabbing = xrGrabs.has(idx);
+    // Hide controller laser when bare hand tracking is active on this side
+    if (handRig && handRig.hands[idx] && handRig.hands[idx].bareActive) {
+      laser.visible = false;
+      continue;
+    }
+    laser.visible = true;
+
+    const grabKey = `ctrl:${idx}`;
+    const isGrabbing = xrGrabs.has(grabKey);
     const hit = isGrabbing ? null : raycastController(ctrl);
 
     if (isGrabbing) {
-      const g = xrGrabs.get(idx);
-      laser.scale.set(1, 1, Math.max(0.2, g.grabDist / 3.5));
+      const g = xrGrabs.get(grabKey);
+      laser.scale.set(1, 1, Math.max(0.18, g.grabDist / 3.5));
       laser.material.color.setHex(0xf4d06f);
       continue;
     }
 
     if (hit) {
-      laser.scale.set(1, 1, Math.max(0.08, hit.distance / 3.5));
+      laser.scale.set(1, 1, Math.max(0.06, hit.distance / 3.5));
       const kind = hit.object.userData?.kind || 'screen';
       const col = kind === 'grabbar' || kind === 'grab-group'
         ? 0xf4d06f
-        : kind === 'dock-btn' || kind === 'kbd-key' || kind === 'panel-btn'
+        : kind === 'dock-btn' || kind === 'kbd-key' || kind === 'kbd-style' || kind === 'panel-btn'
           ? 0x34d399
           : 0x00e5ff;
       laser.material.color.setHex(col);
@@ -1011,7 +1118,7 @@ function pollXRControllers() {
         reticleMesh.lookAt(headPos);
       }
 
-      if (kind === 'screen' && hit.uv && now - state.lastMoveSentTs > 22) {
+      if (kind === 'screen' && hit.uv && now - state.lastMoveSentTs > 16) {
         state.lastMoveSentTs = now;
         sendInput({
           type: 'move',
@@ -1027,7 +1134,7 @@ function pollXRControllers() {
   }
   if (!reticlePlaced && reticleMesh) reticleMesh.visible = false;
 
-  // 4. Quest Gamepad Buttons & Thumbsticks
+  // 5. Quest Gamepad Buttons & Thumbsticks
   if (session) {
     let srcIdx = 0;
     for (const src of session.inputSources) {
@@ -1036,25 +1143,23 @@ function pollXRControllers() {
         srcIdx++;
         continue;
       }
-      const grab = xrGrabs.get(srcIdx);
+      const grab = xrGrabs.get(`ctrl:${srcIdx}`);
       const axes = gp.axes || [];
       const stickX = axes.length >= 4 ? axes[2] : (axes[0] || 0);
       const stickY = axes.length >= 4 ? axes[3] : (axes[1] || 0);
 
-      // While grabbing: Thumbstick Up/Down adjusts depth, Left/Right resizes!
       if (grab) {
         if (Math.abs(stickY) > 0.2) {
-          grab.grabDist = Math.max(0.65, Math.min(3.6, grab.grabDist - stickY * 0.032));
+          grab.grabDist = Math.max(0.45, Math.min(3.6, grab.grabDist - stickY * 0.032));
         }
         if (grab.panel && Math.abs(stickX) > 0.25 && !twoHandGrab) {
           grab.panel.setScale(grab.panel.scaleFactor + stickX * 0.016);
         }
-      } else if (now - lastXRScrollTs > 70 && (Math.abs(stickX) > 0.25 || Math.abs(stickY) > 0.25)) {
+      } else if (now - lastXRScrollTs > 60 && (Math.abs(stickX) > 0.25 || Math.abs(stickY) > 0.25)) {
         lastXRScrollTs = now;
         sendInput({ type: 'scroll', dx: Math.abs(stickX) > 0.25 ? stickX * 2 : 0, dy: Math.abs(stickY) > 0.25 ? stickY * 3 : 0 });
       }
 
-      // Face buttons: A/X (btn 4) toggles 3D Keyboard; B/Y (btn 5) Right-Clicks; Stick Press (btn 3) Recenters!
       const checkEdge = (bIdx) => {
         const key = `${srcIdx}:${bIdx}`;
         const pressed = Boolean(gp.buttons && gp.buttons[bIdx] && gp.buttons[bIdx].pressed);
@@ -1062,15 +1167,9 @@ function pollXRControllers() {
         prevButtonStates.set(key, pressed);
         return pressed && !was;
       };
-      if (checkEdge(4) && spatialKeyboard3D) {
-        spatialKeyboard3D.toggle();
-      }
-      if (checkEdge(5)) {
-        sendInput({ type: 'click', button: 'right' });
-      }
-      if (checkEdge(3)) {
-        recenterWorkspaceToHead();
-      }
+      if (checkEdge(4)) toggleKeyboardWithHead();
+      if (checkEdge(5)) sendInput({ type: 'click', button: 'right' });
+      if (checkEdge(3)) recenterWorkspaceToHead();
       srcIdx++;
     }
   }
@@ -1081,9 +1180,8 @@ function recenterWorkspaceToHead() {
   if (!mainPanel || !camera) return;
 
   if (renderer && renderer.xr.isPresenting) {
-    const xrCam = renderer.xr.getCamera(camera);
-    const headPos = new THREE.Vector3().setFromMatrixPosition(xrCam.matrixWorld);
-    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(xrCam.quaternion);
+    const { pos: headPos, quat } = getCurrentHeadTransform();
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
     fwd.y = 0;
     if (fwd.lengthSq() < 0.001) fwd.set(0, 0, -1);
     fwd.normalize();
@@ -1093,8 +1191,8 @@ function recenterWorkspaceToHead() {
     mainPanel.faceViewerUpright(headPos);
 
     if (spatialDock3D) {
-      spatialDock3D.group.position.copy(headPos).addScaledVector(fwd, 1.25);
-      spatialDock3D.group.position.y = Math.max(0.65, headPos.y - 0.56);
+      spatialDock3D.group.position.copy(headPos).addScaledVector(fwd, 1.15);
+      spatialDock3D.group.position.y = Math.max(0.65, headPos.y - 0.52);
       spatialDock3D.group.lookAt(headPos.x, headPos.y, headPos.z);
     }
   } else {
@@ -1116,8 +1214,9 @@ function renderWebGLFrame() {
     camera.position.y = 1.48 + Math.sin(state.orbitPitch) * 0.45;
     camera.position.z = Math.cos(state.orbitYaw) * orbitR;
     camera.lookAt(0, 1.44, -state.distanceM);
+    if (spatialKeyboard3D) spatialKeyboard3D.updatePokeAndSprings([]);
   } else {
-    pollXRControllers();
+    pollXRInputs();
   }
 
   for (const panel of state.panels.values()) {
@@ -1203,7 +1302,6 @@ function render2DFallbackFrame() {
   ctx.lineWidth = 2.2;
   ctx.strokeRect(sx, sy, sw, sh);
 
-  // Vision-Pro-style Gold Grab Pill Bar under screen in 2.5D preview
   const barW = Math.min(220, sw * 0.36);
   const barX = sx + (sw - barW) / 2;
   const barY = sy + sh + 12;
@@ -1224,7 +1322,7 @@ function render2DFallbackFrame() {
 }
 
 /* ============================================================================
- * 2. MULTI-SCREEN FLOATING WINGS (TERMINAL, OPS, SPLIT WINGS, HOST WINDOWS)
+ * 2. MULTI-SCREEN FLOATING WINGS (TERMINAL, OPS, ZERO-BANDWIDTH SPLIT WINGS)
  * ============================================================================ */
 
 function toggleWingScreen(target, title, accentHex, defaultPos) {
@@ -1236,20 +1334,19 @@ function toggleWingScreen(target, title, accentHex, defaultPos) {
   }
 
   const wCanvas = document.createElement('canvas');
-  wCanvas.width = 1040;
-  wCanvas.height = 620;
+  wCanvas.width = 1080;
+  wCanvas.height = 720;
   const wCtx = wCanvas.getContext('2d');
   wCtx.fillStyle = '#0B0F1A';
-  wCtx.fillRect(0, 0, 1040, 620);
+  wCtx.fillRect(0, 0, wCanvas.width, wCanvas.height);
   wCtx.fillStyle = '#F4D06F';
   wCtx.font = 'bold 28px sans-serif';
   wCtx.fillText(`Connecting ${title}…`, 42, 74);
 
   const pos = defaultPos ? defaultPos.clone() : new THREE.Vector3(-1.45, 1.48, -1.45);
   if (renderer && renderer.xr.isPresenting && camera) {
-    const xrCam = renderer.xr.getCamera(camera);
-    const head = new THREE.Vector3().setFromMatrixPosition(xrCam.matrixWorld);
-    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(xrCam.quaternion);
+    const { pos: head, quat } = getCurrentHeadTransform();
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
     fwd.y = 0;
     if (fwd.lengthSq() < 0.001) fwd.set(0, 0, -1);
     fwd.normalize();
@@ -1274,12 +1371,17 @@ function toggleWingScreen(target, title, accentHex, defaultPos) {
       closable: true,
       accentHex,
     });
-    if (camera) panel.faceViewerUpright(camera.position);
+    if (camera) panel.faceViewerUpright(getCurrentHeadTransform().pos);
     state.panels.set(id, panel);
   }
 
-  connectPanelStream(id, panel || { target, canvas: wCanvas, ctx: wCtx, frameReady: false });
-  showToast(`Spawned 3D ${title} — Hold Grip to move it!`);
+  // Split wings mirror the main 60fps H.264 stream with ZERO extra server bandwidth when H.264 is live!
+  if (!(state.h264Active && (target === 'zoom:left' || target === 'zoom:right'))) {
+    connectPanelStream(id, panel || { target, canvas: wCanvas, ctx: wCtx, frameReady: false });
+  } else {
+    mirrorH264ToSplitWings();
+  }
+  showToast(`Spawned 3D ${title} — Pinch or Grip to move!`);
 }
 
 function removeWingScreen(id) {
@@ -1304,11 +1406,11 @@ function toggleSatelliteWindow(win) {
   }
   const side = state.satellites.size % 2 === 0 ? -1.45 : 1.45;
   const wCanvas = document.createElement('canvas');
-  wCanvas.width = 960;
-  wCanvas.height = 600;
+  wCanvas.width = 1024;
+  wCanvas.height = 640;
   const wCtx = wCanvas.getContext('2d');
   wCtx.fillStyle = '#0E1322';
-  wCtx.fillRect(0, 0, 960, 600);
+  wCtx.fillRect(0, 0, wCanvas.width, wCanvas.height);
   wCtx.fillStyle = '#00E5FF';
   wCtx.font = 'bold 26px sans-serif';
   wCtx.fillText(win.title, 32, 64);
@@ -1328,7 +1430,7 @@ function toggleSatelliteWindow(win) {
       closable: true,
       accentHex: 0x00e5ff,
     });
-    if (camera) panel.faceViewerUpright(camera.position);
+    if (camera) panel.faceViewerUpright(getCurrentHeadTransform().pos);
     state.panels.set(id, panel);
     sat.panel = panel;
   }
@@ -1346,11 +1448,12 @@ function connectPanelStream(panelId, panelObj) {
     } catch {}
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const fps = panelObj.target === 'ops' || panelObj.target === 'terminal' ? 5 : 14;
-  const url = `${proto}//${location.host}/ws/stream?token=${encodeURIComponent(state.token)}&target=${encodeURIComponent(panelObj.target)}&fps=${fps}&quality=70&scale=0.72`;
+  const fps = panelObj.target === 'ops' || panelObj.target === 'terminal' ? 5 : 18;
+  const url = `${proto}//${location.host}/ws/stream?token=${encodeURIComponent(state.token)}&target=${encodeURIComponent(panelObj.target)}&fps=${fps}&quality=82&scale=0.85&codec=jpeg`;
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   ws.onmessage = async (ev) => {
+    if (typeof ev.data === 'string') return;
     const ok = await decodeBinaryFrameToCanvas(ev.data, panelObj.canvas, panelObj.ctx);
     if (ok) panelObj.frameReady = true;
   };
@@ -1358,33 +1461,54 @@ function connectPanelStream(panelId, panelObj) {
 }
 
 /* ============================================================================
- * 3. MAIN WEBSOCKET STREAM, SNAPSHOT BOOTSTRAP & AUTO-RECONNECT
+ * 3. MAIN WEBSOCKET STREAM (60FPS H.264 WEBCODECS AUTO-UPGRADE + SNAPSHOT)
  * ============================================================================ */
 
 async function fetchBootstrapSnapshot() {
   if (!state.token) return;
   try {
-    const res = await fetch(`/api/snapshot?target=desktop&quality=76&scale=0.78&token=${encodeURIComponent(state.token)}`);
+    const res = await fetch(`/api/snapshot?target=desktop&quality=86&scale=1.0&token=${encodeURIComponent(state.token)}`);
     if (!res.ok) return;
     const backend = res.headers.get('X-Capture-Backend') || '';
     const buf = await res.arrayBuffer();
     const ok = await decodeBinaryFrameToCanvas(buf, state.mainFrameCanvas, mainCtx2d);
     if (ok) {
       state.mainFrameReady = true;
-      if (backend) setConnectionStatus(`Live · ${backend}`, 'live');
+      if (backend && !state.h264Active) setConnectionStatus(`Live · ${backend}`, 'live');
     }
   } catch {}
+}
+
+function ensureH264Decoder() {
+  if (!state.h264Decoder && isWebCodecsH264Supported()) {
+    state.h264Decoder = new H264StreamDecoder({
+      canvas: state.mainFrameCanvas,
+      ctx: mainCtx2d,
+      onFrame: () => {
+        state.h264Active = true;
+        state.mainFrameReady = true;
+        mirrorH264ToSplitWings();
+        countRenderedFrame();
+      },
+      onStatus: (label) => {
+        if (statEngine && state.useWebGL) statEngine.textContent = label.slice(0, 14);
+      },
+    });
+  }
+  return state.h264Decoder;
 }
 
 function connectStreams() {
   if (!state.token) return;
   disconnectStreams();
   fetchBootstrapSnapshot();
+  ensureH264Decoder();
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const p = PRESETS[state.preset] || PRESETS.crisp;
+  const codecParam = isWebCodecsH264Supported() ? 'auto' : 'jpeg';
 
-  const streamUrl = `${proto}//${location.host}/ws/stream?token=${encodeURIComponent(state.token)}&target=desktop&fps=${p.fps}&quality=${p.quality}&scale=${p.scale}`;
+  const streamUrl = `${proto}//${location.host}/ws/stream?token=${encodeURIComponent(state.token)}&target=desktop&fps=${p.fps}&quality=${p.quality}&scale=${p.scale}&codec=${codecParam}`;
   const sws = new WebSocket(streamUrl);
   sws.binaryType = 'arraybuffer';
 
@@ -1394,20 +1518,41 @@ function connectStreams() {
   };
 
   sws.onmessage = async (ev) => {
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'h264_config') {
+          const dec = ensureH264Decoder();
+          if (dec && dec.configure(msg)) {
+            state.h264Active = true;
+            setConnectionStatus(`60fps H.264 · ${msg.width}×${msg.height}`, 'live');
+            if (spatialDock3D) spatialDock3D.setPipeWireActive(true);
+            showToast(`60fps Hardware H.264 Active (${msg.width}×${msg.height})!`);
+          }
+        } else if (msg.type === 'mode_switch' && msg.codec === 'jpeg') {
+          state.h264Active = false;
+          if (state.h264Decoder) state.h264Decoder.reset();
+          if (spatialDock3D) spatialDock3D.setPipeWireActive(false);
+        }
+      } catch {}
+      return;
+    }
+
+    if (isZH26Packet(ev.data)) {
+      const dec = ensureH264Decoder();
+      if (dec) dec.feedPacket(ev.data);
+      return;
+    }
+
     const ok = await decodeBinaryFrameToCanvas(ev.data, state.mainFrameCanvas, mainCtx2d);
     if (!ok) return;
     state.mainFrameReady = true;
-    state.fpsCount++;
-    const now = performance.now();
-    if (now - state.fpsLastTs >= 1000) {
-      state.measuredFps = Math.round((state.fpsCount * 1000) / (now - state.fpsLastTs));
-      if (statFps) statFps.textContent = String(state.measuredFps);
-      state.fpsCount = 0;
-      state.fpsLastTs = now;
-    }
+    countRenderedFrame();
   };
 
   sws.onclose = (ev) => {
+    state.h264Active = false;
+    if (state.h264Decoder) state.h264Decoder.reset();
     if (ev.code === 4401) {
       localStorage.removeItem(TOKEN_STORAGE_KEY);
       state.token = null;
@@ -1418,7 +1563,7 @@ function connectStreams() {
     setConnectionStatus('Reconnecting…', 'error');
     if (state.token) {
       clearTimeout(state.reconnectTimer);
-      state.reconnectTimer = setTimeout(connectStreams, 2200);
+      state.reconnectTimer = setTimeout(connectStreams, 2000);
     }
   };
   state.streamWs = sws;
@@ -1437,7 +1582,6 @@ function connectStreams() {
   };
   state.inputWs = iws;
 
-  // Reconnect floating wings
   for (const [pid, panel] of state.panels.entries()) {
     if (pid !== 'main') connectPanelStream(pid, panel);
   }
@@ -1445,6 +1589,8 @@ function connectStreams() {
 
 function disconnectStreams() {
   clearTimeout(state.reconnectTimer);
+  state.h264Active = false;
+  if (state.h264Decoder) state.h264Decoder.reset();
   if (state.streamWs) {
     try {
       state.streamWs.onclose = null;
@@ -1486,17 +1632,18 @@ async function pollCaptureStatus() {
     if (!res.ok) return;
     const st = await res.json();
     state.captureStatus = st;
+    const pw = st.pipewire || {};
     const note = document.getElementById('capture-backend-note');
     if (note) {
-      const pw = st.pipewire || {};
-      note.textContent = `Capture: ${st.active_backend} | Input: ${st.input_backend}${pw.active ? ` | PipeWire ${pw.fps} fps` : ''}`;
+      note.textContent = `Capture: ${st.active_backend} | Encoder: ${pw.encoder || 'auto'} | Input: ${st.input_backend}${pw.active ? ` | ${pw.fps} fps` : ''}`;
     }
-    if (state.token && st.active_backend) {
+    if (spatialDock3D) spatialDock3D.setPipeWireActive(Boolean(pw.h264_active || pw.active));
+    if (state.token && st.active_backend && !state.h264Active) {
       setConnectionStatus(`Live · ${st.active_backend}`, 'live');
     }
   } catch {}
 }
-setInterval(pollCaptureStatus, 6000);
+setInterval(pollCaptureStatus, 5000);
 
 async function triggerPipeWireUpgrade() {
   try {
@@ -1505,8 +1652,9 @@ async function triggerPipeWireUpgrade() {
     const res = await fetch('/api/capture/pipewire/start', { method: 'POST', headers });
     const data = await res.json();
     if (data.ok) {
-      showToast('Approve KDE "Share Screen" on your laptop once for 30fps PipeWire!');
-      setTimeout(pollCaptureStatus, 3000);
+      showToast('Click "Share" ONCE on your desktop ScreenCast prompt → unlocks 60fps 1080p H.264 forever!');
+      setTimeout(pollCaptureStatus, 2500);
+      setTimeout(pollCaptureStatus, 6000);
     } else {
       showToast(data.error || 'PipeWire unavailable');
     }
@@ -1573,8 +1721,8 @@ canvasEl.addEventListener('pointerdown', (e) => {
     handleDockAction(ud.action);
     return;
   }
-  if (ud.kind === 'kbd-key' && ud.spec) {
-    handleSpatialKeyTap(ud.spec);
+  if ((ud.kind === 'kbd-key' || ud.kind === 'kbd-style') && spatialKeyboard3D) {
+    spatialKeyboard3D.triggerByLaser(hit.object, -1);
     return;
   }
   if (ud.kind === 'screen' && hit.uv) {
@@ -1629,7 +1777,7 @@ canvasEl.addEventListener('pointermove', (e) => {
       reticleMesh.lookAt(camera.position);
     }
     const now = performance.now();
-    if (now - state.lastMoveSentTs > 28) {
+    if (now - state.lastMoveSentTs > 20) {
       state.lastMoveSentTs = now;
       sendInput({ type: 'move', u: hit.uv.x, v: 1 - hit.uv.y, target: hit.object.userData.target || 'desktop' });
     }
@@ -1665,7 +1813,7 @@ canvasEl.addEventListener(
 );
 
 /* ============================================================================
- * 5. WEBXR SESSION MANAGEMENT (ENTER VR & QUEST 3S PASSTHROUGH MR)
+ * 5. WEBXR SESSION MANAGEMENT (1.4x SUPERSAMPLING + HAND TRACKING + MR/VR)
  * ============================================================================ */
 
 async function startXRSession(mode) {
@@ -1692,6 +1840,13 @@ async function startXRSession(mode) {
     state.xrSession = session;
     state.xrMode = mode;
 
+    // Supersample Quest 3S WebXR framebuffer for razor-sharp coding text!
+    if (typeof renderer.xr.setFramebufferScaleFactor === 'function') {
+      try {
+        renderer.xr.setFramebufferScaleFactor(1.4);
+      } catch {}
+    }
+
     if (mode === 'immersive-ar') {
       scene.background = null;
       renderer.setClearAlpha(0);
@@ -1704,7 +1859,6 @@ async function startXRSession(mode) {
       if (studioRing) studioRing.visible = true;
     }
 
-    // Show floating 3D Diegetic Spatial Dock inside VR / Passthrough MR!
     if (spatialDock3D) spatialDock3D.group.visible = true;
 
     session.addEventListener('end', () => {
@@ -1712,6 +1866,7 @@ async function startXRSession(mode) {
       state.xrMode = null;
       xrGrabs.clear();
       twoHandGrab = null;
+      handScreenDrag.clear();
       scene.background = new THREE.Color(0x07080d);
       renderer.setClearAlpha(1);
       if (studioFloor) studioFloor.visible = true;
@@ -1723,14 +1878,14 @@ async function startXRSession(mode) {
 
     await renderer.xr.setSession(session);
     setTimeout(recenterWorkspaceToHead, 350);
-    showToast(mode === 'immersive-ar' ? 'Passthrough MR Active — Hold Grip to grab screens!' : 'Immersive VR Active — Hold Grip to grab screens!');
+    showToast(mode === 'immersive-ar' ? 'Passthrough MR Active — Hands & 60fps ready!' : 'Immersive VR Active — Hands & 60fps ready!');
   } catch (err) {
     showToast(`XR start blocked: ${err.message || 'HTTPS headset required'}`);
   }
 }
 
 /* ============================================================================
- * 6. PAIRING (WITH SAVED TOKEN), WINDOWS, TERMINAL & DRAWER CONTROLS
+ * 6. PAIRING (SAVED TOKEN), WINDOWS, TERMINAL & DRAWER CONTROLS
  * ============================================================================ */
 
 async function loadInfoAndPair() {
@@ -1740,7 +1895,6 @@ async function loadInfoAndPair() {
     renderWirelessUrls();
     pollCaptureStatus();
 
-    // 1. Try previously saved pairing token first (zero PIN friction on Quest reload!)
     const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
     if (savedToken) {
       const check = await fetch(`/api/snapshot?target=desktop&scale=0.35&token=${encodeURIComponent(savedToken)}`);
@@ -1754,7 +1908,6 @@ async function loadInfoAndPair() {
       localStorage.removeItem(TOKEN_STORAGE_KEY);
     }
 
-    // 2. Auto-pair smoothly on local loopback preview
     if (state.info?.pairing?.auto_local_available) {
       const pairRes = await fetch('/api/pair/local', { method: 'POST' });
       if (pairRes.ok) {
@@ -1824,7 +1977,7 @@ async function pairWithPin() {
   try {
     localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
   } catch {}
-  document.getElementById('pair-status').textContent = 'Paired cleanly! Streaming real live host display.';
+  document.getElementById('pair-status').textContent = 'Paired! Tap Passthrough MR or Enter VR.';
   showToast('Unlocked — tap Passthrough MR or Enter VR!');
   closeDrawer();
   connectStreams();
@@ -1958,8 +2111,8 @@ function buildVirtualKeyboard() {
 
 const DRAWER_TITLES = {
   windows: '3D Wing Screens & Host Windows',
-  spatial: 'Capture Engine, Ergonomics & Clipboard',
-  keyboard: 'Keyboard & Dev Shortcuts',
+  spatial: '60fps H.264 Capture, Ergonomics & Clipboard',
+  keyboard: '3D Touchable Keyboard & Shortcuts',
   wireless: 'Wireless Quest Pairing',
 };
 
@@ -2019,8 +2172,8 @@ document.getElementById('btn-spawn-left')?.addEventListener('click', () =>
 document.getElementById('btn-spawn-right')?.addEventListener('click', () =>
   toggleWingScreen('zoom:right', 'Right Wing', 0xf4d06f, new THREE.Vector3(1.5, 1.48, -1.35))
 );
-document.getElementById('btn-toggle-vrkbd')?.addEventListener('click', () => spatialKeyboard3D?.toggle());
-document.getElementById('btn-toggle-vrkbd-2')?.addEventListener('click', () => spatialKeyboard3D?.toggle());
+document.getElementById('btn-toggle-vrkbd')?.addEventListener('click', () => toggleKeyboardWithHead());
+document.getElementById('btn-toggle-vrkbd-2')?.addEventListener('click', () => toggleKeyboardWithHead());
 document.getElementById('btn-pipewire-start')?.addEventListener('click', triggerPipeWireUpgrade);
 document.getElementById('btn-term-run')?.addEventListener('click', runHostTerminalCmd);
 document.getElementById('term-cmd-input')?.addEventListener('keydown', (e) => {
@@ -2033,7 +2186,7 @@ document.getElementById('btn-mode-toggle')?.addEventListener('click', () => {
   document.getElementById('mode-label').textContent = state.orbitMode ? 'Orbit View' : 'Ray Control';
   stageHintText.textContent = state.orbitMode
     ? 'Drag anywhere to orbit 3D view • Scroll wheel adjusts distance'
-    : 'Drag Gold Grab Bar to move screens • Click screen to control • Hold Grip in VR';
+    : '60fps H.264 • Bare Hands & 3D Touch Keys • Grip/Pinch: Move';
 });
 
 document.getElementById('slider-curve')?.addEventListener('input', (e) => {
