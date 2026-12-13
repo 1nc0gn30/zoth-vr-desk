@@ -822,9 +822,9 @@ textarea:focus {
   }
 
   .xr-actions .btn {
-    padding: 6px 8px;
+    padding: 8px 11px;
     font-size: 11px;
-    min-height: 34px;
+    min-height: 44px;
   }
 
   .stage-hint {
@@ -864,7 +864,7 @@ textarea:focus {
   }
 
   .drawer {
-    top: 62px;
+    top: 72px;
     right: 8px;
     left: 8px;
     width: auto;

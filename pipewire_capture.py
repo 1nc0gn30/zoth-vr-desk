@@ -96,6 +96,23 @@ def _detect_h264_encoder() -> Tuple[str, List[str]]:
                 "video/x-h264,stream-format=byte-stream,alignment=au",
             ],
         )
+    if _has_gst_element("vah264enc") and _has_gst_element("h264parse"):
+        return (
+            "vah264enc",
+            [
+                "vah264enc",
+                "key-int-max=60",
+                "b-frames=0",
+                "aud=true",
+                "!",
+                "video/x-h264,profile=constrained-baseline",
+                "!",
+                "h264parse",
+                "config-interval=-1",
+                "!",
+                "video/x-h264,stream-format=byte-stream,alignment=au",
+            ],
+        )
     if _has_gst_element("nvh264enc") and _has_gst_element("h264parse"):
         return (
             "nvh264enc",
@@ -107,6 +124,26 @@ def _detect_h264_encoder() -> Tuple[str, List[str]]:
                 "gop-size=60",
                 "zerolatency=true",
                 "aud=true",
+                "!",
+                "video/x-h264,profile=constrained-baseline",
+                "!",
+                "h264parse",
+                "config-interval=-1",
+                "!",
+                "video/x-h264,stream-format=byte-stream,alignment=au",
+            ],
+        )
+    if _has_gst_element("x264enc") and _has_gst_element("h264parse"):
+        return (
+            "x264enc",
+            [
+                "x264enc",
+                "tune=zerolatency",
+                "speed-preset=ultrafast",
+                "key-int-max=60",
+                "bframes=0",
+                "aud=true",
+                "bitrate=10000",
                 "!",
                 "video/x-h264,profile=constrained-baseline",
                 "!",
@@ -130,17 +167,24 @@ def _parse_au_meta(au: bytes, default_codec: str) -> Tuple[bool, str]:
     codec = default_codec
     start = 0
     n = len(au)
-    while True:
-        idx = au.find(b"\x00\x00\x00\x01", start)
-        if idx == -1 or idx + 4 >= n:
+    while start < n:
+        idx4 = au.find(b"\x00\x00\x00\x01", start)
+        idx3 = au.find(b"\x00\x00\x01", start)
+        if idx4 == -1 and idx3 == -1:
             break
-        nal_byte = au[idx + 4]
+        if idx4 != -1 and (idx3 == -1 or idx4 <= idx3):
+            nal_off = idx4 + 4
+        else:
+            nal_off = idx3 + 3
+        if nal_off >= n:
+            break
+        nal_byte = au[nal_off]
         nal_type = nal_byte & 0x1F
         if nal_type == 5:
             is_key = True
-        elif nal_type == 7 and idx + 8 <= n:
-            codec = f"avc1.{au[idx + 5]:02x}{au[idx + 6]:02x}{au[idx + 7]:02x}"
-        start = idx + 4
+        elif nal_type == 7 and nal_off + 4 <= n:
+            codec = f"avc1.{au[nal_off + 1]:02x}{au[nal_off + 2]:02x}{au[nal_off + 3]:02x}"
+        start = nal_off + 1
     return is_key, codec
 
 
@@ -193,6 +237,7 @@ class PipeWireScreenCaster:
         self._fps: float = 0.0
         self._running = False
         self._starting = False
+        self._stop_requested = False
         self._last_error: str = ""
         self._node_id: Optional[int] = None
         self._width: int = 1920
@@ -310,6 +355,7 @@ class PipeWireScreenCaster:
             if not interactive and not self.has_saved_token():
                 return {"ok": False, "needs_consent": True, "error": "No saved ScreenCast restore token yet"}
             self._starting = True
+            self._stop_requested = False
             self._last_error = ""
 
         t = threading.Thread(
@@ -323,6 +369,7 @@ class PipeWireScreenCaster:
 
     def stop(self) -> None:
         with self._lock:
+            self._stop_requested = True
             self._running = False
             self._starting = False
             proc = self._gst_proc
@@ -464,7 +511,19 @@ class PipeWireScreenCaster:
             if not enc_args:
                 raise RuntimeError("No GStreamer H.264 or JPEG encoder found")
 
-            is_h264 = enc_name in ("vah264lpenc", "nvh264enc")
+            is_h264 = enc_name in ("vah264lpenc", "vah264enc", "nvh264enc", "x264enc")
+            with self._lock:
+                if self._stop_requested:
+                    try:
+                        pw_fd_obj.close()
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._starting = False
+                    return
             cmd: List[str] = [
                 "gst-launch-1.0",
                 "-q",

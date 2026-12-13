@@ -1,5 +1,22 @@
+# Python & pytest caches
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 .pytest_cache/
+.coverage
+htmlcov/
+
+# Local TLS SAN certificates & KDE ScreenCast portal restore tokens
 .certs/
+
+# Quest Launcher Android build artifacts & compiled APKs (distribute via GitHub Releases)
+quest-launcher/build/
+*.apk
+*.idsig
+*.keystore
+
+# Logs & temporary files
 *.log
+*.tmp
+*.bak
+.DS_Store

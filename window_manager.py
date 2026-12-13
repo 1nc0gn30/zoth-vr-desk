@@ -6,8 +6,10 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -100,31 +102,48 @@ class WindowManager:
         self.dry_run = dry_run
         self._sim_windows: List[WindowInfo] = [WindowInfo(**asdict(w)) for w in SIMULATED_WINDOWS]
         self._sim_clipboard: str = "https://nullai.tech — Zoth Spatial Desk wireless clipboard ready"
+        self._cache_lock = threading.Lock()
+        self._displays_cache: Optional[Tuple[float, List[DisplayInfo]]] = None
+        self._live_x11_cache: Optional[Tuple[float, bool]] = None
+        self._cache_ttl = 5.0
 
     def _x_env(self) -> Dict[str, str]:
         env = os.environ.copy()
         env["DISPLAY"] = self.display
         return env
 
-    def has_live_x11(self) -> bool:
-        if not os.environ.get("DISPLAY") and self.dry_run:
-            return False
-        if not shutil.which("xrandr"):
-            return False
-        try:
-            proc = subprocess.run(
-                ["xrandr", "--query"],
-                env=self._x_env(),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=1.5,
-                check=False,
-            )
-            return proc.returncode == 0
-        except Exception:
-            return False
+    def has_live_x11(self, force_refresh: bool = False) -> bool:
+        now = time.monotonic()
+        with self._cache_lock:
+            if not force_refresh and self._live_x11_cache is not None and (now - self._live_x11_cache[0]) < self._cache_ttl:
+                return self._live_x11_cache[1]
 
-    def list_displays(self) -> List[DisplayInfo]:
+        live = False
+        if not (not os.environ.get("DISPLAY") and self.dry_run) and shutil.which("xrandr"):
+            try:
+                proc = subprocess.run(
+                    ["xrandr", "--query"],
+                    env=self._x_env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
+                live = proc.returncode == 0
+            except Exception:
+                live = False
+
+        with self._cache_lock:
+            self._live_x11_cache = (now, live)
+        return live
+
+    def list_displays(self, force_refresh: bool = False) -> List[DisplayInfo]:
+        now = time.monotonic()
+        with self._cache_lock:
+            if not force_refresh and self._displays_cache is not None and (now - self._displays_cache[0]) < self._cache_ttl:
+                return [DisplayInfo(**asdict(d)) for d in self._displays_cache[1]]
+
+        result: Optional[List[DisplayInfo]] = None
         if shutil.which("xrandr") and not (self.dry_run and not os.environ.get("DISPLAY")):
             try:
                 proc = subprocess.run(
@@ -139,22 +158,27 @@ class WindowManager:
                 if proc.returncode == 0:
                     displays = self._parse_xrandr(proc.stdout)
                     if displays:
-                        return displays
+                        result = displays
             except Exception:
                 pass
 
-        return [
-            DisplayInfo(
-                id="disp-0",
-                name="Zoth-Virtual-Primary",
-                width=1920,
-                height=1080,
-                x=0,
-                y=0,
-                primary=True,
-                simulated=True,
-            )
-        ]
+        if result is None:
+            result = [
+                DisplayInfo(
+                    id="disp-0",
+                    name="Zoth-Virtual-Primary",
+                    width=1920,
+                    height=1080,
+                    x=0,
+                    y=0,
+                    primary=True,
+                    simulated=True,
+                )
+            ]
+
+        with self._cache_lock:
+            self._displays_cache = (now, result)
+        return [DisplayInfo(**asdict(d)) for d in result]
 
     @staticmethod
     def _parse_xrandr(output: str) -> List[DisplayInfo]:
@@ -337,6 +361,16 @@ class WindowManager:
             cmd = ["wmctrl", "-i", "-r", window_id, "-e", f"0,{primary.x + half_w},{primary.y},{half_w},{primary.height}"]
         else:
             raise ValueError(f"Unsupported action: {action}")
+
+        if not shutil.which(cmd[0]):
+            return {
+                "ok": False,
+                "window_id": window_id,
+                "action": action,
+                "dry_run": False,
+                "simulated": False,
+                "error": f"{cmd[0]} is not installed",
+            }
 
         proc = subprocess.run(
             cmd,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import hmac
 import json
 import os
@@ -12,7 +13,8 @@ import secrets
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
+from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -31,6 +33,19 @@ PUBLIC_DIR = BASE_DIR / "public"
 CERTS_DIR = BASE_DIR / ".certs"
 VERSION = "3.0.0"
 TOKEN_TTL_SECONDS = 12 * 3600
+PAIR_MAX_FAILURES = 10
+PAIR_WINDOW_SECONDS = 60.0
+
+# Allow CORS only from loopback, RFC1918 LAN, or Tailscale CGNAT origins (never public websites)
+LOCAL_CORS_ORIGIN_REGEX = (
+    r"^https?://("
+    r"localhost|127\.0\.0\.1|\[::1\]|"
+    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+    r"100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+    r")(:\d+)?$"
+)
 
 
 class PairRequest(BaseModel):
@@ -51,11 +66,30 @@ class TerminalCommandRequest(BaseModel):
 
 
 class SessionAuth:
-    """Ephemeral 6-digit PIN + Bearer session token manager."""
+    """Ephemeral 6-digit PIN + Bearer session token manager with brute-force rate limiting."""
 
     def __init__(self, pin: Optional[str] = None) -> None:
         self.pin = pin or os.environ.get("ZOTH_VR_PIN") or f"{secrets.randbelow(900000) + 100000}"
         self._tokens: Dict[str, float] = {}
+        self._failures: Dict[str, List[float]] = {}
+
+    def is_rate_limited(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        recent = [ts for ts in self._failures.get(client_ip, []) if (now - ts) < PAIR_WINDOW_SECONDS]
+        if recent:
+            self._failures[client_ip] = recent
+        else:
+            self._failures.pop(client_ip, None)
+        return len(recent) >= PAIR_MAX_FAILURES
+
+    def record_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        recent = [ts for ts in self._failures.get(client_ip, []) if (now - ts) < PAIR_WINDOW_SECONDS]
+        recent.append(now)
+        self._failures[client_ip] = recent
+
+    def clear_failures(self, client_ip: str) -> None:
+        self._failures.pop(client_ip, None)
 
     def verify_pin(self, candidate: str) -> bool:
         return hmac.compare_digest(self.pin.strip(), candidate.strip())
@@ -108,17 +142,34 @@ def create_app(
     auth = SessionAuth(pin=pin)
     started_at = time.time()
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            capture_engine.stop()
+            input_engine.close()
+
     app = FastAPI(
         title="Zoth Spatial Desk",
         version=VERSION,
         description="Zero-cable WebXR Virtual Desktop & Multi-Window Remote Workstation",
+        lifespan=lifespan,
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origin_regex=LOCAL_CORS_ORIGIN_REGEX,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
 
     # Expose state for tests & diagnostics
     app.state.auth = auth
@@ -132,6 +183,20 @@ def create_app(
         "default_quality": default_quality,
         "dry_run": dry_run,
     }
+
+    def _is_trusted_loopback(request: Request) -> bool:
+        client_host = request.client.host if request.client else ""
+        if client_host not in ("127.0.0.1", "::1"):
+            return False
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return False
+        origin = (request.headers.get("origin") or "").strip()
+        if origin:
+            parsed = urlparse(origin)
+            if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+                return False
+        return True
 
     def _extract_token(request: Request, token_q: Optional[str] = None) -> Optional[str]:
         header = request.headers.get("authorization") or ""
@@ -186,8 +251,7 @@ def create_app(
         request: Request,
         token: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
-        client_host = request.client.host if request.client else ""
-        if client_host not in ("127.0.0.1", "::1"):
+        if not _is_trusted_loopback(request):
             require_auth(request, token)
         return capture_engine.pipewire.start_async(interactive=True)
 
@@ -196,8 +260,7 @@ def create_app(
         request: Request,
         token: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
-        client_host = request.client.host if request.client else ""
-        if client_host not in ("127.0.0.1", "::1"):
+        if not _is_trusted_loopback(request):
             require_auth(request, token)
         capture_engine.pipewire.stop()
         return {"ok": True, **capture_engine.get_capture_status()}
@@ -211,9 +274,12 @@ def create_app(
 
     @app.get("/api/info")
     async def api_info(request: Request) -> Dict[str, Any]:
-        displays = [asdict(d) for d in wm.list_displays()]
-        windows = [asdict(w) for w in wm.list_windows()]
-        urls = _build_urls()
+        displays, windows, urls = await asyncio.gather(
+            asyncio.to_thread(wm.list_displays),
+            asyncio.to_thread(wm.list_windows),
+            asyncio.to_thread(_build_urls),
+        )
+        displays_dict = [asdict(d) for d in displays]
         client_host = request.client.host if request.client else ""
         is_loopback = client_host in ("127.0.0.1", "::1", "localhost")
         return {
@@ -227,14 +293,14 @@ def create_app(
             "default_fps": default_fps,
             "default_quality": default_quality,
             "urls": urls,
-            "displays": displays,
+            "displays": displays_dict,
             "window_count": len(windows),
             "capture": capture_engine.get_capture_status(),
             "input_backend": input_engine.backend_name,
             "pairing": {
                 "method": "6-digit PIN -> POST /api/pair -> Bearer token",
                 "pin_length": len(auth.pin),
-                "auto_local_available": is_loopback and os.environ.get("ZOTH_VR_DISABLE_LOCAL_PAIR") != "1",
+                "auto_local_available": _is_trusted_loopback(request) and os.environ.get("ZOTH_VR_DISABLE_LOCAL_PAIR") != "1",
                 "instructions": [
                     "Start host bridge with TLS: zoth-vr-desk serve --tls --port 8448",
                     "On Meta Quest 3/3S Browser, open the HTTPS Wi-Fi or Tailscale URL and accept the local SAN cert once.",
@@ -245,9 +311,17 @@ def create_app(
         }
 
     @app.post("/api/pair")
-    async def api_pair(body: PairRequest) -> Dict[str, Any]:
+    async def api_pair(body: PairRequest, request: Request) -> Dict[str, Any]:
+        client_ip = request.client.host if request.client else "unknown"
+        if auth.is_rate_limited(client_ip):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed PIN attempts; wait 60 seconds and retry",
+            )
         if not auth.verify_pin(body.pin):
+            auth.record_failure(client_ip)
             raise HTTPException(status_code=401, detail="Invalid 6-digit pairing PIN")
+        auth.clear_failures(client_ip)
         session = auth.issue_token()
         return {
             **session,
@@ -259,9 +333,8 @@ def create_app(
     async def api_pair_local(request: Request) -> Dict[str, Any]:
         if os.environ.get("ZOTH_VR_DISABLE_LOCAL_PAIR") == "1":
             raise HTTPException(status_code=403, detail="Loopback auto-pair disabled")
-        client_host = request.client.host if request.client else ""
-        if client_host not in ("127.0.0.1", "::1"):
-            raise HTTPException(status_code=403, detail="Local auto-pair is restricted to loopback clients")
+        if not _is_trusted_loopback(request):
+            raise HTTPException(status_code=403, detail="Local auto-pair is restricted to same-origin loopback clients")
         session = auth.issue_token()
         return {
             **session,
@@ -272,13 +345,16 @@ def create_app(
 
     @app.get("/api/windows")
     async def api_windows() -> Dict[str, Any]:
-        displays = [asdict(d) for d in wm.list_displays()]
-        windows = [asdict(w) for w in wm.list_windows()]
+        displays, windows, live_x11 = await asyncio.gather(
+            asyncio.to_thread(wm.list_displays),
+            asyncio.to_thread(wm.list_windows),
+            asyncio.to_thread(wm.has_live_x11),
+        )
         return {
-            "displays": displays,
-            "windows": windows,
+            "displays": [asdict(d) for d in displays],
+            "windows": [asdict(w) for w in windows],
             "count": len(windows),
-            "live_x11": wm.has_live_x11(),
+            "live_x11": live_x11,
         }
 
     @app.post("/api/window/action")
@@ -287,20 +363,20 @@ def create_app(
         _token: str = Depends(require_auth),
     ) -> Dict[str, Any]:
         try:
-            return wm.perform_window_action(body.window_id, body.action)
+            return await asyncio.to_thread(wm.perform_window_action, body.window_id, body.action)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/clipboard")
     async def api_get_clipboard(_token: str = Depends(require_auth)) -> Dict[str, Any]:
-        return wm.get_clipboard()
+        return await asyncio.to_thread(wm.get_clipboard)
 
     @app.post("/api/clipboard")
     async def api_set_clipboard(
         body: ClipboardRequest,
         _token: str = Depends(require_auth),
     ) -> Dict[str, Any]:
-        return wm.set_clipboard(body.text)
+        return await asyncio.to_thread(wm.set_clipboard, body.text)
 
     @app.post("/api/input")
     async def api_input(
@@ -361,16 +437,21 @@ def create_app(
                         data = json.loads(msg_text)
                     except json.JSONDecodeError:
                         continue
-                    if "fps" in data:
-                        cfg["fps"] = max(5, min(60, int(data["fps"])))
-                    if "quality" in data:
-                        cfg["quality"] = max(35, min(95, int(data["quality"])))
-                    if "scale" in data:
-                        cfg["scale"] = max(0.35, min(1.0, float(data["scale"])))
-                    if "target" in data and isinstance(data["target"], str):
-                        cfg["target"] = data["target"][:64]
-                    if "codec" in data and data["codec"] in ("auto", "h264", "jpeg"):
-                        cfg["codec"] = data["codec"]
+                    if not isinstance(data, dict):
+                        continue
+                    try:
+                        if "fps" in data:
+                            cfg["fps"] = max(5, min(60, int(data["fps"])))
+                        if "quality" in data:
+                            cfg["quality"] = max(35, min(95, int(data["quality"])))
+                        if "scale" in data:
+                            cfg["scale"] = max(0.35, min(1.0, float(data["scale"])))
+                        if "target" in data and isinstance(data["target"], str):
+                            cfg["target"] = data["target"][:64]
+                        if "codec" in data and data["codec"] in ("auto", "h264", "jpeg"):
+                            cfg["codec"] = data["codec"]
+                    except (ValueError, TypeError):
+                        continue
             except (WebSocketDisconnect, RuntimeError):
                 stop_event.set()
 
@@ -458,7 +539,7 @@ def create_app(
                         raise ValueError("Payload must be a JSON object")
                     res = await asyncio.to_thread(input_engine.handle_event, payload)
                     await websocket.send_text(json.dumps(res))
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     await websocket.send_text(json.dumps({"ok": False, "error": str(exc)}))
         except WebSocketDisconnect:
             pass
@@ -488,7 +569,7 @@ def create_app(
             '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
             "  <url>\n"
             "    <loc>https://zoth.nullai.tech/vr-desk/</loc>\n"
-            "    <lastmod>2026-12-09</lastmod>\n"
+            "    <lastmod>2026-12-13</lastmod>\n"
             "    <changefreq>weekly</changefreq>\n"
             "    <priority>1.0</priority>\n"
             "  </url>\n"

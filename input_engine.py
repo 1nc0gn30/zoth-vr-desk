@@ -8,6 +8,7 @@ Fallback backend: xdotool (without --sync) for X11-only hosts.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -369,13 +370,25 @@ class InputEngine:
         return disp.x, disp.y, max(1, disp.width), max(1, disp.height)
 
     def _resolve_desktop_uv(self, u: float, v: float, target: str) -> Tuple[float, float, int, int]:
-        u_c = max(0.0, min(1.0, float(u)))
-        v_c = max(0.0, min(1.0, float(v)))
-        rx, ry, rw, rh = self._resolve_target_rect(target)
-        px = int(round(rx + u_c * (rw - 1)))
-        py = int(round(ry + v_c * (rh - 1)))
+        u_f = float(u)
+        v_f = float(v)
+        if not (math.isfinite(u_f) and math.isfinite(v_f)):
+            raise ValueError("Coordinates u and v must be finite numbers")
+        u_c = max(0.0, min(1.0, u_f))
+        v_c = max(0.0, min(1.0, v_f))
         displays = self.wm.list_displays()
         disp = displays[0]
+        if target and target.startswith("win:"):
+            wid = target[4:]
+            win = self.wm.get_window(wid)
+            if win:
+                rx, ry, rw, rh = win.x, win.y, max(1, win.width), max(1, win.height)
+            else:
+                rx, ry, rw, rh = disp.x, disp.y, max(1, disp.width), max(1, disp.height)
+        else:
+            rx, ry, rw, rh = disp.x, disp.y, max(1, disp.width), max(1, disp.height)
+        px = int(round(rx + u_c * (rw - 1)))
+        py = int(round(ry + v_c * (rh - 1)))
         dw = max(1, disp.width - 1)
         dh = max(1, disp.height - 1)
         abs_u = max(0.0, min(1.0, (px - disp.x) / dw))
@@ -580,6 +593,8 @@ class InputEngine:
         if event_type == "scroll":
             dx = float(payload.get("dx", 0.0))
             dy = float(payload.get("dy", 0.0))
+            if not (math.isfinite(dx) and math.isfinite(dy)):
+                raise ValueError("Scroll deltas dx and dy must be finite numbers")
             steps_y = max(-10, min(10, int(round(dy))))
             steps_x = max(-10, min(10, int(round(dx))))
             self.telemetry.last_action = f"scroll({steps_x},{steps_y})"

@@ -123,7 +123,7 @@ class ScreenCaptureEngine:
         self._term_lock = threading.Lock()
         self._term_lines: Deque[str] = deque(
             [
-                "Zoth Spatial Terminal v2.0 — Live Host Shell",
+                "Zoth Spatial Terminal v3.0 — Live Host Shell",
                 f"Host: {socket.gethostname()}  |  CWD: {os.getcwd()}",
                 "Run quick commands from the VR Dock or Keyboard drawer.",
                 "",
@@ -211,6 +211,7 @@ class ScreenCaptureEngine:
         if self.input_engine.dry_run:
             with self._term_lock:
                 self._term_lines.append("[dry-run] simulated execution ok")
+                self._term_seq += 1
             return {"ok": True, "dry_run": True, "output": "[dry-run] ok"}
         try:
             proc = subprocess.run(
@@ -511,7 +512,7 @@ class ScreenCaptureEngine:
         draw.text((44, 326), "QUEST 3S SPATIAL BRIDGE STATUS", fill=(212, 175, 55), font=self._font_sm)
         pw = cap_st["pipewire"]
         info_lines = [
-            f"PipeWire 30fps Portal : {'ACTIVE (' + str(pw['fps']) + ' fps)' if pw['active'] else 'Standby (click Enable 30fps PipeWire in VR Dock)'}",
+            f"PipeWire 60fps Portal : {'ACTIVE (' + str(pw['fps']) + ' fps · ' + str(pw['encoder']) + ')' if pw['active'] else 'Standby (click Enable 60fps H.264 in VR Dock)'}",
             f"Spectacle Wayland     : {'LIVE REAL DESKTOP' if cap_st['spectacle_live'] else 'Standby'}",
             f"Pointer / Keys Input  : {tel.event_count} events  |  Last: {tel.last_action}",
             f"Active Cursor         : ({tel.cursor_px}, {tel.cursor_py})  UV ({tel.cursor_u:.2f}, {tel.cursor_v:.2f})",
@@ -555,11 +556,16 @@ class ScreenCaptureEngine:
         draw.rounded_rectangle([308, 10, 512, 34], radius=6, fill=(26, 32, 48), outline=(212, 175, 55))
         draw.text((320, 15), mode_tag, fill=(212, 175, 55), font=self._font_xs)
 
-        right_hud = (
-            f"HOST {metrics['hostname']}  |  LOAD {metrics['load_1m']:.2f}  |  "
-            f"RAM {metrics['mem_used_gb']}/{metrics['mem_total_gb']}G ({metrics['mem_pct']}%)  |  {date_str} {clock_str}"
-        )
-        draw.text((cw - 650, 15), right_hud, fill=(176, 194, 220), font=self._font_xs)
+        if cw >= 1120:
+            right_hud = (
+                f"HOST {metrics['hostname']}  |  LOAD {metrics['load_1m']:.2f}  |  "
+                f"RAM {metrics['mem_used_gb']}/{metrics['mem_total_gb']}G ({metrics['mem_pct']}%)  |  {date_str} {clock_str}"
+            )
+        else:
+            right_hud = f"LOAD {metrics['load_1m']:.2f}  |  RAM {metrics['mem_pct']}%  |  {clock_str}"
+        hud_w = draw.textlength(right_hud, font=self._font_xs)
+        hud_x = max(528, int(cw - hud_w - 18))
+        draw.text((hud_x, 15), right_hud, fill=(176, 194, 220), font=self._font_xs)
 
         if target.startswith("win:"):
             self._draw_satellite_window(draw, cw, ch, target[4:], tel, metrics, now)
@@ -600,7 +606,7 @@ class ScreenCaptureEngine:
 
         lines = [
             ("zoth@spatial:~$ ", "zoth-vr-desk serve --tls --port 8448", (0, 229, 255)),
-            ("[OK] ", "HTTPS/WSS SAN cert ready (Tailscale 100.106.132.5)", (34, 197, 94)),
+            ("[OK] ", f"HTTPS/WSS SAN cert ready ({metrics['hostname']} · LAN + Tailscale)", (34, 197, 94)),
             ("[OK] ", f"Input Engine: {self.input_engine.backend_name}", (34, 197, 94)),
             ("[RX] ", f"Input events: {tel.event_count} | Last: {tel.last_action}", (212, 175, 55)),
             ("[KEYS] ", " ".join(list(tel.recent_keys)[-5:]) or "(use 3D VR keyboard or shortcuts)", (180, 196, 224)),
@@ -620,7 +626,7 @@ class ScreenCaptureEngine:
         rx1, ry1, rx2, ry2 = 694, 68, cw - 28, 456
         draw.rounded_rectangle([rx1, ry1, rx2, ry2], radius=10, fill=(14, 18, 29), outline=(212, 175, 55), width=2)
         draw.rectangle([rx1 + 2, ry1 + 2, rx2 - 2, ry1 + 36], fill=(22, 28, 44))
-        draw.text((rx1 + 16, ry1 + 11), "vr_desk.js — 6DoF Grabbable Spatial Desk v2.0", fill=(244, 228, 172), font=self._font_sm)
+        draw.text((rx1 + 16, ry1 + 11), "vr_desk.js — 6DoF Grabbable Spatial Desk v3.0", fill=(244, 228, 172), font=self._font_sm)
         for i in range(28):
             amp = 0.25 + 0.72 * abs(math.sin(now * 2.6 + i * 0.42))
             bx = rx1 + 18 + i * 18

@@ -16,31 +16,58 @@ from typing import Any, Dict, List, Optional
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
+from pipewire_capture import _detect_h264_encoder  # noqa: E402
+from server import VERSION  # noqa: E402
 from tls_certs import discover_host_ips, ensure_tls_certificate  # noqa: E402
 from window_manager import WindowManager  # noqa: E402
 
-VERSION = "1.0.0"
-
 
 def check_dependencies() -> Dict[str, Any]:
-    bins = ["ffmpeg", "xdotool", "wmctrl", "xrandr", "grim", "xclip", "wl-copy", "openssl", "tailscale"]
+    bins = [
+        "ffmpeg",
+        "gst-launch-1.0",
+        "spectacle",
+        "xdotool",
+        "wmctrl",
+        "xrandr",
+        "grim",
+        "xclip",
+        "wl-copy",
+        "openssl",
+        "tailscale",
+    ]
     bin_status = {b: shutil.which(b) for b in bins}
     py_mods = {}
-    for mod in ["fastapi", "uvicorn", "websockets", "PIL", "cv2"]:
+    for mod in ["fastapi", "uvicorn", "websockets", "PIL", "cv2", "numpy"]:
         try:
             __import__(mod)
             py_mods[mod] = True
         except Exception:
             py_mods[mod] = False
+    optional_py = {}
+    for mod in ["evdev", "jeepney"]:
+        try:
+            __import__(mod)
+            optional_py[mod] = True
+        except Exception:
+            optional_py[mod] = False
     vendor_three = (ROOT_DIR / "public" / "vendor" / "three.module.js").exists()
+    enc_name, _ = _detect_h264_encoder()
+    uinput_rw = os.access("/dev/uinput", os.R_OK | os.W_OK)
     all_core = all(py_mods.values()) and bool(bin_status["openssl"]) and vendor_three
     return {
         "ok": all_core,
         "version": VERSION,
         "python": sys.executable,
         "python_modules": py_mods,
+        "optional_modules": optional_py,
         "system_binaries": bin_status,
         "offline_threejs": vendor_three,
+        "v3_acceleration": {
+            "h264_encoder": enc_name,
+            "uinput_ready": bool(optional_py["evdev"] and uinput_rw),
+            "pipewire_portal_ready": bool(optional_py["jeepney"] and bin_status["gst-launch-1.0"]),
+        },
     }
 
 
@@ -57,6 +84,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         argv.append("--tls")
     if args.pin:
         argv.extend(["--pin", args.pin])
+    if args.display:
+        argv.extend(["--display", args.display])
     if args.dry_run_input:
         argv.append("--dry-run-input")
     if args.force_canvas:
@@ -126,6 +155,12 @@ def cmd_check_deps(args: argparse.Namespace) -> int:
         print(f"  Offline Three  : {'OK' if report['offline_threejs'] else 'MISSING'}")
         for mod, ok in report["python_modules"].items():
             print(f"  py:{mod:<11} : {'OK' if ok else 'MISSING'}")
+        for mod, ok in report["optional_modules"].items():
+            print(f"  opt:{mod:<10} : {'OK' if ok else 'optional'}")
+        acc = report["v3_acceleration"]
+        print(f"  v3:h264_enc    : {acc['h264_encoder']}")
+        print(f"  v3:uinput      : {'READY' if acc['uinput_ready'] else 'fallback (xdotool)'}")
+        print(f"  v3:pipewire    : {'READY' if acc['pipewire_portal_ready'] else 'fallback (spectacle/x11)'}")
         for b, path in report["system_binaries"].items():
             print(f"  bin:{b:<10} : {path or 'MISSING'}")
     return 0 if report["ok"] else 1
@@ -148,6 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--pin", default=None, help="6-digit pairing PIN")
     p_serve.add_argument("--fps", type=int, default=30)
     p_serve.add_argument("--quality", type=int, default=72)
+    p_serve.add_argument("--display", default=None, help="X11 DISPLAY override (default: $DISPLAY or :0)")
     p_serve.add_argument("--dry-run-input", action="store_true")
     p_serve.add_argument("--force-canvas", action="store_true")
 

@@ -380,7 +380,8 @@ class SpatialPanel {
 
     const barW = Math.min(0.62, Math.max(0.36, this.baseWidthM * 0.32));
     const barH = 0.068;
-    const barTex = makePillButtonTexture(`✥  ${this.title.slice(0, 16)}`, '#151923', '#F4D06F', '#D4AF37', 380, 72);
+    const barTexW = Math.round((barW / barH) * 72);
+    const barTex = makePillButtonTexture(`✥  ${this.title.slice(0, 16)}`, '#151923', '#F4D06F', '#D4AF37', barTexW, 72);
     const barGeo = new THREE.PlaneGeometry(barW, barH);
     const barMat = new THREE.MeshBasicMaterial({ map: barTex, transparent: true, side: THREE.DoubleSide });
     this.grabBarMesh = new THREE.Mesh(barGeo, barMat);
@@ -531,7 +532,7 @@ class SpatialDock3D {
     this.group.add(plate);
 
     items.forEach((it, idx) => {
-      const tex = makePillButtonTexture(it.label, it.bg, it.fg, it.bd, 236, 74);
+      const tex = makePillButtonTexture(it.label, it.bg, it.fg, it.bd, 212, 74);
       const mesh = new THREE.Mesh(
         new THREE.PlaneGeometry(btnW, btnH),
         new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide })
@@ -544,7 +545,7 @@ class SpatialDock3D {
       if (it.id === 'pipewire') this.pwBtn = mesh;
     });
 
-    const gTex = makePillButtonTexture('✥ Move Dock', '#121620', '#D4AF37', '#665218', 220, 56);
+    const gTex = makePillButtonTexture('✥ Move Dock', '#121620', '#D4AF37', '#665218', 306, 56);
     this.grabBar = new THREE.Mesh(
       new THREE.PlaneGeometry(0.24, 0.044),
       new THREE.MeshBasicMaterial({ map: gTex, transparent: true, side: THREE.DoubleSide })
@@ -558,8 +559,8 @@ class SpatialDock3D {
     if (this.pwLive === active || !this.pwBtn) return;
     this.pwLive = active;
     const tex = active
-      ? makePillButtonTexture('⚡ 60fps LIVE', '#0C2A1E', '#34D399', '#10B981', 236, 74)
-      : makePillButtonTexture('⚡ 60fps H.264', '#211909', '#FBBF24', '#F59E0B', 236, 74);
+      ? makePillButtonTexture('⚡ 60fps LIVE', '#0C2A1E', '#34D399', '#10B981', 212, 74)
+      : makePillButtonTexture('⚡ 60fps H.264', '#211909', '#FBBF24', '#F59E0B', 212, 74);
     this.pwBtn.material.map?.dispose();
     this.pwBtn.material.map = tex;
     this.pwBtn.material.needsUpdate = true;
@@ -1897,9 +1898,14 @@ async function loadInfoAndPair() {
 
     const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
     if (savedToken) {
-      const check = await fetch(`/api/snapshot?target=desktop&scale=0.35&token=${encodeURIComponent(savedToken)}`);
+      const check = await fetch(`/api/snapshot?target=desktop&scale=0.5&token=${encodeURIComponent(savedToken)}`);
       if (check.ok) {
         state.token = savedToken;
+        try {
+          const buf = await check.arrayBuffer();
+          const ok = await decodeBinaryFrameToCanvas(buf, state.mainFrameCanvas, mainCtx2d);
+          if (ok) state.mainFrameReady = true;
+        } catch {}
         document.getElementById('pair-status').textContent = 'Resumed paired Quest session cleanly!';
         connectStreams();
         loadWindows();
@@ -2283,9 +2289,13 @@ document.getElementById('btn-sol-tip')?.addEventListener('click', (e) => {
   showToast('Copied Solana tip address');
 });
 
-// Boot sequence
+// Boot sequence: start pairing/info fetch immediately so network overlaps with WebGL init
 buildVirtualKeyboard();
+loadInfoAndPair();
 if (!tryInitWebGL()) {
   init2DFallback();
 }
-loadInfoAndPair();
+const initialDrawer = new URLSearchParams(window.location.search).get('drawer');
+if (initialDrawer && Object.prototype.hasOwnProperty.call(DRAWER_TITLES, initialDrawer)) {
+  openDrawer(initialDrawer);
+}

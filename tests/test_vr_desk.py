@@ -16,7 +16,8 @@ from starlette.websockets import WebSocketDisconnect
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-from server import create_app  # noqa: E402
+from pipewire_capture import H264AccessUnit, _parse_au_meta  # noqa: E402
+from server import PAIR_MAX_FAILURES, VERSION, create_app  # noqa: E402
 from tls_certs import ensure_tls_certificate  # noqa: E402
 
 
@@ -222,14 +223,14 @@ def test_tls_san_certificate_generation(tmp_path: Path) -> None:
     cert_dir = tmp_path / "certs"
     cert_path, key_path, sans = ensure_tls_certificate(
         cert_dir,
-        extra_ips=["100.106.132.5"],
+        extra_ips=["100.64.42.5"],
         force=True,
     )
     assert cert_path.exists()
     assert key_path.exists()
     assert "localhost" in sans["dns"]
     assert "127.0.0.1" in sans["ips"]
-    assert "100.106.132.5" in sans["ips"]
+    assert "100.64.42.5" in sans["ips"]
 
     out = subprocess.check_output(
         ["openssl", "x509", "-in", str(cert_path), "-noout", "-text"],
@@ -238,7 +239,7 @@ def test_tls_san_certificate_generation(tmp_path: Path) -> None:
     )
     assert "DNS:localhost" in out
     assert "IP Address:127.0.0.1" in out
-    assert "IP Address:100.106.132.5" in out
+    assert "IP Address:100.64.42.5" in out
 
 
 def test_cli_commands() -> None:
@@ -269,3 +270,95 @@ def test_cli_commands() -> None:
     assert p_win.returncode == 0
     wdata = json.loads(p_win.stdout)
     assert len(wdata["windows"]) >= 1
+
+    p_ver = subprocess.run([cli, "--version", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    assert p_ver.returncode == 0
+    assert json.loads(p_ver.stdout)["version"] == VERSION
+    assert data["version"] == VERSION
+    assert "v3_acceleration" in deps
+
+
+def test_cors_security_headers_and_local_pair_guard(client: TestClient) -> None:
+    # Public internet origin MUST NOT receive Access-Control-Allow-Origin
+    r_evil = client.get("/health", headers={"Origin": "https://evil.example"})
+    assert r_evil.status_code == 200
+    assert "access-control-allow-origin" not in {k.lower() for k in r_evil.headers.keys()}
+    assert r_evil.headers.get("X-Content-Type-Options") == "nosniff"
+    assert r_evil.headers.get("X-Frame-Options") == "SAMEORIGIN"
+    assert r_evil.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+
+    # Loopback / LAN / Tailscale origins ARE allowed
+    for trusted_origin in [
+        "https://127.0.0.1:8448",
+        "http://localhost:8448",
+        "https://192.168.1.42:8448",
+        "https://100.64.42.5:8448",
+    ]:
+        r_ok = client.get("/health", headers={"Origin": trusted_origin})
+        assert r_ok.status_code == 200
+        assert r_ok.headers.get("access-control-allow-origin") == trusted_origin
+
+    # Non-loopback or cross-site /api/pair/local MUST be rejected with 403
+    assert client.post("/api/pair/local").status_code == 403
+    loopback_client = TestClient(client.app, client=("127.0.0.1", 51234))
+    assert loopback_client.post("/api/pair/local", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert loopback_client.post("/api/pair/local", headers={"Origin": "https://evil.example"}).status_code == 403
+    ok_local = loopback_client.post(
+        "/api/pair/local",
+        headers={"Origin": "http://127.0.0.1:8448", "Sec-Fetch-Site": "same-origin"},
+    )
+    assert ok_local.status_code == 200
+    assert ok_local.json()["paired_via"] == "loopback"
+
+
+def test_pin_bruteforce_rate_limit(client: TestClient) -> None:
+    for _ in range(PAIR_MAX_FAILURES):
+        res = client.post("/api/pair", json={"pin": "000000"})
+        assert res.status_code == 401
+    blocked = client.post("/api/pair", json={"pin": TEST_PIN})
+    assert blocked.status_code == 429
+
+
+def test_non_finite_input_terminal_and_h264_packet(client: TestClient) -> None:
+    token = _pair_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # NaN / Inf string coordinates must fail with 400
+    assert client.post("/api/input", json={"type": "move", "u": "nan", "v": 0.5}, headers=headers).status_code == 400
+    assert client.post("/api/input", json={"type": "scroll", "dx": "inf", "dy": 0}, headers=headers).status_code == 400
+
+    # Terminal endpoint requires auth and works cleanly in dry-run mode
+    assert client.post("/api/terminal/run", json={"command": "echo hi"}).status_code == 401
+    term_res = client.post("/api/terminal/run", json={"command": "echo hi"}, headers=headers)
+    assert term_res.status_code == 200
+    assert term_res.json()["ok"] is True
+
+    # Snapshot works for desktop, terminal, ops, and satellite windows
+    for target in ["desktop", "terminal", "ops", "win:sim-code"]:
+        snap = client.get(f"/api/snapshot?target={target}", headers=headers)
+        assert snap.status_code == 200
+        assert snap.content[:2] == b"\xff\xd8"
+
+    # Capture status & H.264 ZH26 packet framing + Annex-B parser (4-byte & 3-byte start codes)
+    st = client.get("/api/capture/status")
+    assert st.status_code == 200
+    assert "pipewire" in st.json()
+
+    sample_au = b"\x00\x00\x00\x01\x09\x10\x00\x00\x00\x01\x67\x42\xc0\x2a\x00\x00\x01\x65\x88"
+    is_key, codec = _parse_au_meta(sample_au, "avc1.42001f")
+    assert is_key is True
+    assert codec == "avc1.42c02a"
+
+    unit = H264AccessUnit(
+        seq=7,
+        timestamp_ms=1234,
+        is_keyframe=True,
+        codec=codec,
+        width=1920,
+        height=1080,
+        data=sample_au,
+    )
+    pkt = unit.to_packet()
+    assert pkt[:4] == b"ZH26"
+    assert pkt[4] == 1
+    assert pkt[16:] == sample_au

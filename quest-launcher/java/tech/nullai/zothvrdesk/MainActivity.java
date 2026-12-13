@@ -20,9 +20,9 @@ import android.widget.Toast;
 public class MainActivity extends Activity {
     private static final String PREFS = "zoth_spatial_desk_prefs";
     private static final String KEY_CUSTOM_URL = "custom_url";
-    private static final String URL_WIFI = "https://100.71.116.90:8448";
-    private static final String URL_TAILSCALE = "https://100.106.132.5:8448";
-    private static final String URL_USB = "https://127.0.0.1:8448";
+    private static final String URL_WIFI = BuildConfig.DEFAULT_WIFI_URL;
+    private static final String URL_TAILSCALE = BuildConfig.DEFAULT_TAILSCALE_URL;
+    private static final String URL_USB = BuildConfig.DEFAULT_USB_URL;
 
     private EditText urlInput;
     private TextView statusLabel;
@@ -114,7 +114,7 @@ public class MainActivity extends Activity {
         card.setLayoutParams(cardLp);
 
         TextView badge = new TextView(this);
-        badge.setText("ZOTHOS  //  QUEST 3S WEBXR WORKSTATION");
+        badge.setText("ZOTHOS  //  QUEST 3 / 3S WEBXR WORKSTATION v" + BuildConfig.VERSION_NAME);
         badge.setTextColor(Color.parseColor("#D4AF37"));
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         badge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -133,7 +133,7 @@ public class MainActivity extends Activity {
         card.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Launches directly into Meta Quest Browser for native 6DoF Passthrough MR, curved ultrawide Linux streaming, floating windows & laser control.");
+        sub.setText("Launches directly into Meta Quest Browser for 60fps 1080p H.264 streaming, 25-joint hand tracking, 4-style touchable 3D keyboards & Passthrough MR.");
         sub.setTextColor(Color.parseColor("#9DA8A2"));
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(

@@ -7,11 +7,24 @@ import os
 import socket
 import subprocess
 from pathlib import Path
+import time
 from typing import Dict, List, Optional, Tuple
 
+_IP_CACHE_TTL = 15.0
+_IP_CACHE: Optional[Tuple[float, Dict[str, List[str]]]] = None
 
-def discover_host_ips() -> Dict[str, List[str]]:
-    """Return discovered local LAN IPv4s and Tailscale IPv4s."""
+
+def discover_host_ips(*, force: bool = False) -> Dict[str, List[str]]:
+    """Return discovered local LAN IPv4s and Tailscale IPv4s (cached for 15s)."""
+    global _IP_CACHE
+    now = time.monotonic()
+    if not force and _IP_CACHE is not None and (now - _IP_CACHE[0]) < _IP_CACHE_TTL:
+        cached = _IP_CACHE[1]
+        return {
+            "lan_ips": list(cached["lan_ips"]),
+            "tailscale_ips": list(cached["tailscale_ips"]),
+        }
+
     lan_ips: List[str] = []
     tailscale_ips: List[str] = []
 
@@ -66,9 +79,14 @@ def discover_host_ips() -> Dict[str, List[str]]:
         except Exception:
             pass
 
-    return {
+    result = {
         "lan_ips": lan_ips,
         "tailscale_ips": tailscale_ips,
+    }
+    _IP_CACHE = (now, result)
+    return {
+        "lan_ips": list(lan_ips),
+        "tailscale_ips": list(tailscale_ips),
     }
 
 
@@ -95,7 +113,7 @@ def ensure_tls_certificate(
     key_path = cert_dir / "key.pem"
     meta_path = cert_dir / "sans.txt"
 
-    discovered = discover_host_ips()
+    discovered = discover_host_ips(force=True)
     hostname = socket.gethostname()
 
     dns_names: List[str] = ["localhost"]
